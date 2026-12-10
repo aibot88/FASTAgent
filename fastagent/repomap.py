@@ -118,6 +118,7 @@ async def repo_map(
     max_depth: int = 3,
     max_files: int = 200,
     include_symbols: bool = True,
+    record_telemetry: bool = True,
 ) -> dict:
     start = time.monotonic()
     request_id = new_request_id()
@@ -161,28 +162,29 @@ async def repo_map(
         running_bytes += est
 
     total_ms = round((time.monotonic() - start) * 1000)
-    record_run(
-        config,
-        {
-            "request_id": request_id,
-            "tool": "repo_map",
-            "route": "local",
-            "mode": "raw",
-            "status": "ok",
-            "total_ms": total_ms,
-            "local_io_ms": total_ms,
-            "files_requested": len(filtered),
-            "files_read": len(kept_entries),
-        },
-        {
-            "root": str(root_path),
-            "total_matching_files": len(filtered),
-            "returned_files": len(kept_entries),
-            "truncated": truncated_count > 0 or byte_truncated,
-            "files_resolved": [str(root_path / e["path"]) for e in kept_entries[:100]],
-            "repo_files": kept_entries[:100],
-        },
-    )
+    if record_telemetry:
+        record_run(
+            config,
+            {
+                "request_id": request_id,
+                "tool": "repo_map",
+                "route": "local",
+                "mode": "raw",
+                "status": "ok",
+                "total_ms": total_ms,
+                "local_io_ms": total_ms,
+                "files_requested": len(filtered),
+                "files_read": len(kept_entries),
+            },
+            {
+                "root": str(root_path),
+                "total_matching_files": len(filtered),
+                "returned_files": len(kept_entries),
+                "truncated": truncated_count > 0 or byte_truncated,
+                "files_resolved": [str(root_path / e["path"]) for e in kept_entries[:100]],
+                "repo_files": kept_entries[:100],
+            },
+        )
     return {
         "request_id": request_id,
         "root": str(root_path),

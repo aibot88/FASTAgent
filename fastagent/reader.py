@@ -109,6 +109,7 @@ async def batch_read(
     query: str = "",
     max_raw_bytes: int = 0,
     force_mode: str = "auto",
+    record_telemetry: bool = True,
 ) -> dict:
     start = time.monotonic()
     request_id = new_request_id()
@@ -155,40 +156,41 @@ async def batch_read(
                 "errors": errors,
                 "elapsed_ms": total_ms,
             }
-            record_run(
-                config,
-                {
-                    "request_id": request_id,
-                    "tool": "batch_read",
-                    "route": "deepseek",
-                    "mode": "reduced",
-                    "status": "ok",
-                    "model": reduced.get("model", ""),
-                    "worker_effort": reduced.get("effort", ""),
-                    "total_ms": total_ms,
-                    "local_io_ms": local_io_ms,
-                    "worker_ms": timings.get("elapsed_ms"),
-                    "worker_ttfb_ms": timings.get("ttfb_ms"),
-                    "worker_first_content_ms": timings.get("first_content_ms"),
-                    "tok_per_s": timings.get("tok_per_s", 0.0),
-                    "total_input_bytes": total_raw_bytes,
-                    "files_requested": len(files),
-                    "files_read": len(ok_items),
-                    "reasoning_tokens": usage.get("reasoning_tokens", 0),
-                    "completion_tokens": usage.get("completion_tokens", 0),
-                    "prompt_tokens": usage.get("prompt_tokens", 0),
-                    "worker_usage": usage,
-                },
-                {
-                    "query": query.strip(),
-                    "file_specs": selected_specs,
-                    "files_resolved": [i["path"] for i in ok_items],
-                    "file_errors": errors,
-                    "findings": reduced["findings"],
-                    "chunk_reasoning": reduced.get("chunk_reasoning", []),
-                    "timings": timings,
-                },
-            )
+            if record_telemetry:
+                record_run(
+                    config,
+                    {
+                        "request_id": request_id,
+                        "tool": "batch_read",
+                        "route": "deepseek",
+                        "mode": "reduced",
+                        "status": "ok",
+                        "model": reduced.get("model", ""),
+                        "worker_effort": reduced.get("effort", ""),
+                        "total_ms": total_ms,
+                        "local_io_ms": local_io_ms,
+                        "worker_ms": timings.get("elapsed_ms"),
+                        "worker_ttfb_ms": timings.get("ttfb_ms"),
+                        "worker_first_content_ms": timings.get("first_content_ms"),
+                        "tok_per_s": timings.get("tok_per_s", 0.0),
+                        "total_input_bytes": total_raw_bytes,
+                        "files_requested": len(files),
+                        "files_read": len(ok_items),
+                        "reasoning_tokens": usage.get("reasoning_tokens", 0),
+                        "completion_tokens": usage.get("completion_tokens", 0),
+                        "prompt_tokens": usage.get("prompt_tokens", 0),
+                        "worker_usage": usage,
+                    },
+                    {
+                        "query": query.strip(),
+                        "file_specs": selected_specs,
+                        "files_resolved": [i["path"] for i in ok_items],
+                        "file_errors": errors,
+                        "findings": reduced["findings"],
+                        "chunk_reasoning": reduced.get("chunk_reasoning", []),
+                        "timings": timings,
+                    },
+                )
             return resp
         fitted, was_truncated = _fit_raw_budget(ok_items, raw_limit)
         total_ms = round((time.monotonic() - start) * 1000)
@@ -206,6 +208,40 @@ async def batch_read(
             "errors": errors,
             "elapsed_ms": total_ms,
         }
+        if record_telemetry:
+            record_run(
+                config,
+                {
+                    "request_id": request_id,
+                    "tool": "batch_read",
+                    "route": "local",
+                    "mode": mode,
+                    "status": "ok",
+                    "total_ms": total_ms,
+                    "local_io_ms": local_io_ms,
+                    "total_input_bytes": total_raw_bytes,
+                    "files_requested": len(files),
+                    "files_read": len(ok_items),
+                    "error": f"reducer_{reducer_status}",
+                },
+                {
+                    "query": query.strip(),
+                    "file_specs": selected_specs,
+                    "files_resolved": [i["path"] for i in ok_items],
+                    "file_errors": errors,
+                },
+            )
+        return resp
+
+    if force_mode == "raw":
+        budget = int(config.get("max_batch_bytes", 2097152))
+        fitted, was_truncated = _fit_raw_budget(ok_items, budget)
+    else:
+        fitted, was_truncated = _fit_raw_budget(ok_items, raw_limit)
+
+    total_ms = round((time.monotonic() - start) * 1000)
+    mode = "raw_truncated" if was_truncated else "raw"
+    if record_telemetry:
         record_run(
             config,
             {
@@ -219,7 +255,6 @@ async def batch_read(
                 "total_input_bytes": total_raw_bytes,
                 "files_requested": len(files),
                 "files_read": len(ok_items),
-                "error": f"reducer_{reducer_status}",
             },
             {
                 "query": query.strip(),
@@ -228,37 +263,6 @@ async def batch_read(
                 "file_errors": errors,
             },
         )
-        return resp
-
-    if force_mode == "raw":
-        budget = int(config.get("max_batch_bytes", 2097152))
-        fitted, was_truncated = _fit_raw_budget(ok_items, budget)
-    else:
-        fitted, was_truncated = _fit_raw_budget(ok_items, raw_limit)
-
-    total_ms = round((time.monotonic() - start) * 1000)
-    mode = "raw_truncated" if was_truncated else "raw"
-    record_run(
-        config,
-        {
-            "request_id": request_id,
-            "tool": "batch_read",
-            "route": "local",
-            "mode": mode,
-            "status": "ok",
-            "total_ms": total_ms,
-            "local_io_ms": local_io_ms,
-            "total_input_bytes": total_raw_bytes,
-            "files_requested": len(files),
-            "files_read": len(ok_items),
-        },
-        {
-            "query": query.strip(),
-            "file_specs": selected_specs,
-            "files_resolved": [i["path"] for i in ok_items],
-            "file_errors": errors,
-        },
-    )
     return {
         "request_id": request_id,
         "mode": mode,

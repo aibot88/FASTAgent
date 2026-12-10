@@ -328,6 +328,180 @@ async def chat_json(
     return parsed, usage, err
 
 
+async def chat_tools_detailed(
+    client: httpx.AsyncClient,
+    url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    tools: list[dict] | None,
+    effort: str,
+    max_tokens: int,
+    timeout: float = 120.0,
+) -> tuple[dict | None, dict[str, int], str | None, dict]:
+    t0 = time.monotonic()
+    body: dict = {
+        "model": model,
+        "messages": messages,
+        "reasoning_effort": effort,
+        "max_tokens": int(max_tokens),
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    meta: dict = {
+        "ttfb_ms": None,
+        "first_reasoning_ms": None,
+        "first_content_ms": None,
+        "elapsed_ms": 0,
+        "tok_per_s": 0.0,
+        "finish_reason": None,
+        "reasoning_text": "",
+        "raw_content": "",
+    }
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+
+    async def _stream_once() -> tuple[dict | None, dict[str, int], str | None, dict]:
+        async with client.stream("POST", url, json=body, headers=headers) as res:
+            meta["ttfb_ms"] = round((time.monotonic() - t0) * 1000)
+            if res.status_code >= 400:
+                err_body = (await res.aread()).decode("utf-8", errors="replace").strip()[:300]
+                meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+                meta["error_detail"] = err_body
+                return None, {}, f"http_{res.status_code}", meta
+            content_type = res.headers.get("content-type", "").lower()
+            if "application/json" in content_type:
+                raw_bytes = await res.aread()
+                meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+                obj = json.loads(raw_bytes)
+                choice = obj["choices"][0]
+                usage = extract_usage(obj)
+                finish_reason = choice.get("finish_reason")
+                meta["finish_reason"] = finish_reason
+                msg = choice.get("message") or {}
+                rc = msg.get("reasoning_content") or ""
+                if isinstance(rc, str) and rc:
+                    reasoning_parts.append(rc[:24000])
+                content = msg.get("content") or ""
+                if isinstance(content, str) and content:
+                    content_parts.append(content[:24000])
+                tool_calls = msg.get("tool_calls") or []
+                comp_toks = usage.get("completion_tokens", 0)
+                if meta["elapsed_ms"] > 0 and comp_toks > 0:
+                    meta["tok_per_s"] = round(comp_toks / (meta["elapsed_ms"] / 1000.0), 1)
+                if finish_reason not in (None, "stop", "tool_calls"):
+                    return None, usage, f"incomplete_{finish_reason}", meta
+                if not str(content).strip() and not tool_calls:
+                    return None, usage, "empty_response", meta
+                assistant_msg: dict = {"role": "assistant", "content": content}
+                if tool_calls:
+                    assistant_msg["tool_calls"] = tool_calls
+                if rc:
+                    assistant_msg["reasoning_content"] = rc[:24000]
+                return assistant_msg, usage, None, meta
+
+            reasoning_len = 0
+            finish_reason = None
+            usage: dict[str, int] = {}
+            tc_map: dict[int, dict] = {}
+            async for raw_line in res.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except ValueError:
+                    continue
+                if obj.get("usage"):
+                    usage = extract_usage(obj)
+                choices = obj.get("choices") or []
+                if choices:
+                    ch = choices[0]
+                    if ch.get("finish_reason"):
+                        finish_reason = ch["finish_reason"]
+                    delta = ch.get("delta") or {}
+                    rc = delta.get("reasoning_content")
+                    if isinstance(rc, str) and rc:
+                        if meta["first_reasoning_ms"] is None:
+                            meta["first_reasoning_ms"] = round((time.monotonic() - t0) * 1000)
+                        if reasoning_len < 24000:
+                            take = rc[: 24000 - reasoning_len]
+                            reasoning_parts.append(take)
+                            reasoning_len += len(take)
+                    cc = delta.get("content")
+                    if isinstance(cc, str) and cc:
+                        if meta["first_content_ms"] is None:
+                            meta["first_content_ms"] = round((time.monotonic() - t0) * 1000)
+                        content_parts.append(cc)
+                    tcs = delta.get("tool_calls") or []
+                    if isinstance(tcs, list):
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            idx = tc.get("index", 0)
+                            if not isinstance(idx, int):
+                                idx = 0
+                            slot = tc_map.setdefault(
+                                idx,
+                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc.get("id"):
+                                slot["id"] = str(tc["id"])
+                            if tc.get("type"):
+                                slot["type"] = str(tc["type"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    slot["function"]["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += str(fn["arguments"])
+
+            meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+            meta["finish_reason"] = finish_reason
+            content = "".join(content_parts)
+            tool_calls = [tc_map[i] for i in sorted(tc_map)]
+            comp_toks = usage.get("completion_tokens", 0)
+            if meta["elapsed_ms"] > 0 and comp_toks > 0:
+                meta["tok_per_s"] = round(comp_toks / (meta["elapsed_ms"] / 1000.0), 1)
+            if finish_reason not in (None, "stop", "tool_calls"):
+                return None, usage, f"incomplete_{finish_reason}", meta
+            if not content.strip() and not tool_calls:
+                return None, usage, "empty_response", meta
+            assistant_msg = {"role": "assistant", "content": content}
+            if tool_calls:
+                assistant_msg["tool_calls"] = tool_calls
+            if reasoning_parts:
+                assistant_msg["reasoning_content"] = "".join(reasoning_parts)[:24000]
+            return assistant_msg, usage, None, meta
+
+    try:
+        return await asyncio.wait_for(_stream_once(), timeout=float(timeout))
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+        return None, {}, "timeout", meta
+    except httpx.HTTPError:
+        meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+        return None, {}, "http_error", meta
+    except (ImportError, OSError, ValueError, KeyError, IndexError, TypeError):
+        meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+        return None, {}, "client_error", meta
+    finally:
+        if reasoning_parts:
+            meta["reasoning_text"] = "".join(reasoning_parts)[:24000]
+        if content_parts:
+            meta["raw_content"] = "".join(content_parts)[:24000]
+
+
 def _build_chunks(items: list[dict], chunk_chars: int) -> list[str]:
     chunks: list[str] = []
     current_parts: list[str] = []

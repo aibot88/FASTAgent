@@ -4,9 +4,6 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from fastagent.compare import run_neon_compare
 from fastagent.config import ROOT, load_config
-from fastagent.reader import batch_read as run_batch_read
-from fastagent.repomap import repo_map as run_repo_map
-from fastagent.search import batch_grep as run_batch_grep
 from fastagent.solver import fast_solve as run_fast_solve
 from fastagent.telemetry import get_trace, list_runs, save_feedback
 
@@ -41,20 +38,31 @@ def monitor_html() -> str:
 
 
 @mcp.tool(name="open_monitor", title="FASTAgent Monitor", meta=PANE_META)
-def open_monitor(limit: int = 50) -> dict[str, Any]:
-    """Open the FASTAgent Monitor dashboard showing live runs, timings, reasoning chains, and Neon A/B comparisons."""
-    return list_runs(config, limit=limit)
+def open_monitor(limit: int = 50, llm_only: bool = True) -> dict[str, Any]:
+    """Open the FASTAgent Monitor dashboard showing DeepSeek Agent runs, trajectories, diffs, reasoning chains, and Neon A/B comparisons."""
+    return list_runs(config, limit=limit, llm_only=llm_only)
 
 
 @mcp.tool(meta=APP_ONLY_META)
-def app_list_runs(limit: int = 50, tool_filter: str = "", status_filter: str = "") -> dict[str, Any]:
+def app_list_runs(
+    limit: int = 50,
+    tool_filter: str = "",
+    status_filter: str = "",
+    llm_only: bool = True,
+) -> dict[str, Any]:
     """Internal app-only tool to list FASTAgent runs and KPIs."""
-    return list_runs(config, limit=limit, tool_filter=tool_filter, status_filter=status_filter)
+    return list_runs(
+        config,
+        limit=limit,
+        tool_filter=tool_filter,
+        status_filter=status_filter,
+        llm_only=llm_only,
+    )
 
 
 @mcp.tool(meta=APP_ONLY_META)
 def app_get_trace(request_id: str) -> dict[str, Any]:
-    """Internal app-only tool to fetch full trace, reasoning chains, and saved comparisons."""
+    """Internal app-only tool to fetch full trace, agent trajectory, diffs, reasoning chains, and saved comparisons."""
     return get_trace(config, request_id)
 
 
@@ -71,95 +79,31 @@ async def app_run_neon_compare(request_id: str, baseline_model: str = "gemini-4-
 
 
 @mcp.tool()
-async def batch_read(
-    files: list[str | dict[str, Any]],
-    query: str = "",
-    max_raw_bytes: int = 0,
-    force_mode: str = "auto",
-) -> dict[str, Any]:
-    """Read multiple local files or line ranges (e.g. 'a.py:1-80') in one call. Strictly read-only.
-
-    When total bytes <= max_raw_bytes (default 40KB), returns verbatim line-numbered text immediately.
-    When total bytes > max_raw_bytes and query is non-empty, fans out parallel DeepSeek V4.1 Flash (max)
-    Map-Reduce for high-recall breadth tasks in its sweet spot (scoped code lookup, security clue
-    scanning, literature/doc triage), falling back to truncated raw text if unconfigured.
-    Treat mode="reduced" as an index only; verify critical lines with force_mode="raw" before
-    architecture design, security false-positive triage, data analysis, or edits.
-    """
-    return await run_batch_read(
-        files=files,
-        config=config,
-        query=query,
-        max_raw_bytes=max_raw_bytes,
-        force_mode=force_mode,
-    )
-
-
-@mcp.tool()
-async def batch_grep(
-    root: str,
-    patterns: list[str],
-    glob: str = "",
-    max_matches_per_pattern: int = 50,
-    context_lines: int = 2,
-    query: str = "",
-) -> dict[str, Any]:
-    """Search multiple regex/literal patterns concurrently under root using ripgrep.
-
-    Ideal for multi-symbol tracing, call-site lookup, and high-recall security sink/pattern sweeps
-    in one turn. If output exceeds max_raw_bytes and query is non-empty, reduces via parallel
-    DeepSeek V4.1 Flash (max) for breadth triage, falling back to truncated raw matches if unconfigured.
-    """
-    return await run_batch_grep(
-        root=root,
-        patterns=patterns,
-        config=config,
-        glob=glob,
-        max_matches_per_pattern=max_matches_per_pattern,
-        context_lines=context_lines,
-        query=query,
-    )
-
-
-@mcp.tool()
-async def repo_map(
-    root: str,
-    max_depth: int = 3,
-    max_files: int = 200,
-    include_symbols: bool = True,
-) -> dict[str, Any]:
-    """Return a compact file tree and top-level AST/regex symbols for a repository in one call.
-
-    Avoids serial directory listing turns and automatically excludes sensitive files and build/dependency folders.
-    """
-    return await run_repo_map(
-        root=root,
-        config=config,
-        max_depth=max_depth,
-        max_files=max_files,
-        include_symbols=include_symbols,
-    )
-
-
-@mcp.tool()
 async def fast_solve(
     task: str,
+    cwd: str = "",
     files: list[str | dict[str, Any]] | None = None,
     context: str = "",
+    allow_write: bool = True,
     skip_decision: bool = False,
 ) -> dict[str, Any]:
-    """Delegate an independent read-only task to DeepSeek V4.1 Flash (Decision: low -> Worker: max).
+    """Delegate a scoped engineering, research, or file task to the FASTAgent sub-agent (DeepSeek V4.1 Flash).
 
-    Pass local file paths or 'path:start-end' in files so FASTAgent reads them locally without
-    duplicating code in the host prompt. Decision (low) routes sweet-spot tasks (scoped code/tests,
-    single/few-file bug fixes, high-recall security clue scanning, literature/doc triage) to Worker (max).
-    If status is local_required, continue handling the task in Gemini Neon.
+    Uses 3-layer gating:
+    - Layer 0 local rule filter rejects non-sweet-spot requests in 0ms without calling any LLM.
+    - Layer 1 Decision (low) routes sweet-spot tasks to Worker (max) or returns status="local_required".
+    - Layer 2 Worker (max) runs a multi-turn tool-calling loop with internal workspace-scoped
+      repo_map, batch_grep, batch_read, edit_file, and write_file (no terminal/shell execution).
+
+    Pass cwd (workspace root) and/or files. If status=="local_required", handle directly in Gemini Neon.
     """
     return await run_fast_solve(
         task=task,
         config=config,
+        cwd=cwd,
         files=files,
         context=context,
+        allow_write=allow_write,
         skip_decision=skip_decision,
     )
 

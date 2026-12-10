@@ -1,10 +1,10 @@
 <div align="center">
 
-# ⚡ FASTAgent
+# ⚡ FASTAgent v2
 
-**High-Speed Read-Only Sub-Agent & Telemetry MCP Server for Antigravity**
+**Unified Read-Write Sub-Agent & Telemetry MCP Server for Antigravity**
 
-*Accelerate your frontier coding agent without sacrificing precision — powered by a two-stage **DeepSeek V4.1 Flash** (`low` Decision → `max` Worker/Reducer) architecture and an interactive **FASTAgent Monitor** MCP App.*
+*Accelerate your frontier coding agent without sacrificing precision — powered by a 3-layer **DeepSeek V4.1 Flash** architecture (`Layer 0` Rule Filter → `Layer 1` `low` Decision Gate → `Layer 2` `max` Multi-Turn Read-Write Tool-Calling Sub-Agent) and the interactive **FASTAgent Monitor** MCP App.*
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Server](https://img.shields.io/badge/MCP-FastMCP%20%2B%20UI%20App-00ADD8?style=for-the-badge)](https://modelcontextprotocol.io/)
@@ -15,31 +15,29 @@
 
 ---
 
-## 🎯 Why FASTAgent?
+## 🎯 Why FASTAgent v2?
 
-Frontier models (such as **Gemini Neon**) deliver top-tier architectural reasoning, agentic orchestration, and final edit precision—but using a heavy frontier model for serial file reads, multi-pattern greps, log scanning, and first-pass summarization adds seconds of prefill and round-trip latency on every turn.
+In v1, exposing `repo_map`, `batch_read`, and `batch_grep` at the same top level as `fast_solve`—and restricting `fast_solve` to read-only—meant the primary frontier model kept calling low-level read tools itself and rarely delegated actual work to DeepSeek.
 
-**FASTAgent** solves this as a **strictly read-only MCP server** with built-in routing and observability:
+**FASTAgent v2** collapses the entire surface into a **1 + 1 MCP design** (`fast_solve` + `open_monitor`):
 
-1. **Zero-Latency Local Fast Path**: Reads/greps `<= 40 KB` return raw, exact local text in milliseconds with zero LLM overhead.
-2. **Two-Stage DeepSeek V4.1 Flash Pipeline**:
-   - **Decision Gate (`reasoning_effort: "low"`)**: Evaluates context, task complexity, and confidence (`min_confidence >= 0.7`) in ~1–2s. If the task is outside the fast sweet spot, it returns `status: "local_required"` so your frontier model takes over immediately.
-   - **Parallel Worker / Map-Reduce (`reasoning_effort: "max"`)**: Fans out large batches (`> 40 KB`) or scoped read-only tasks across up to `max_concurrency` parallel DeepSeek V4.1 Flash `max` workers with exact `file:line` citations.
-3. **Automatic Observability & One-Click A/B Benchmarking**: Every tool call is automatically traced to local JSON (`logs/traces/`) and visualized in the embedded **FASTAgent Monitor** MCP App—complete with waterfall timelines, reasoning traces, quality ratings, and **1-click Gemini Neon A/B comparison**.
+1. **Layer 0 — Deterministic Rule Pre-Filter (0ms, 0 LLM calls)**: Non-sweet-spot requests (general chat, browser/GUI/SaaS workflows, pure terminal/ops commands, or missing workspace/files) are rejected locally in milliseconds before touching any LLM.
+2. **Layer 1 — Decision Gate (`reasoning_effort: "low"`)**: Evaluates scoped complexity and confidence (`min_confidence >= 0.7`). Out-of-scope tasks immediately return `status: "local_required"` for Gemini Neon.
+3. **Layer 2 — Read-Write Tool-Calling Sub-Agent (`reasoning_effort: "max"`)**: Runs an autonomous multi-turn OpenAI `tool_calls` loop inside `cwd` using internal `repo_map`, `batch_grep`, `batch_read`, `edit_file`, and `write_file` (up to `max_agent_turns`), then returns the summary, `files_modified` diffs, and full step trajectory. Shell/terminal execution remains strictly on the host frontier model.
 
 ---
 
-## 🏗️ Architecture
+## 🏗️ v2 Architecture
 
 ```mermaid
 flowchart LR
-    A["Frontier Model (Antigravity / MCP Client)"] -->|"repo_map / batch_read / batch_grep / fast_solve"| B["FASTAgent MCP Server"]
-    B -->|"<= 40 KB or force_mode=raw"| C["Local Fast Path (ripgrep + Python AST)"]
-    B -->|"> 40 KB + query / fast_solve"| D["Decision Gate: DeepSeek V4.1 Flash (low)"]
-    D -->|"confidence < 0.7 or out-of-scope"| E["Return local_required -> Frontier Model"]
-    D -->|"in sweet spot"| F["Parallel Worker / Reducer: DeepSeek V4.1 Flash (max)"]
-    C --> G["Telemetry Store (logs/traces + comparisons)"]
-    F --> G
+    A["Primary Frontier Model (Gemini Neon / MCP Client)"] -->|"fast_solve(task, cwd, files?, allow_write?)"| B["Layer 0: Local Rule Pre-Filter (0ms)"]
+    B -->|"non-sweet-spot"| E["Return local_required -> Frontier Model"]
+    B -->|"sweet-spot candidate"| C["Layer 1: Decision Gate (DeepSeek V4.1 Flash low)"]
+    C -->|"neon or confidence < 0.7"| E
+    C -->|"deepseek"| D["Layer 2: Multi-Turn Sub-Agent (DeepSeek V4.1 Flash max)"]
+    D <-->|"tool_calls"| F["Internal Workspace Tools: repo_map / batch_grep / batch_read / edit_file / write_file"]
+    D -->|"answer + diffs + trajectory"| G["Telemetry Store (logs/traces + comparisons)"]
     G --> H["FASTAgent Monitor (MCP App UI)"]
     H -->|"1-Click A/B Compare"| I["Headless Frontier Baseline (agy)"]
 ```
@@ -48,40 +46,33 @@ flowchart LR
 
 ## 🧭 Task Routing Matrix (Sweet-Spot Guide)
 
-Based on **LiveBench**, **SWE-bench Verified**, and **CyberGym** capability profiles, FASTAgent routes high-volume read-only and scoped tasks to DeepSeek V4.1 Flash while reserving precision-critical work for your primary frontier model:
-
-| Category | Route to **FASTAgent** (`DeepSeek V4.1 Flash max`) | Keep on **Primary Frontier Model** (`Gemini Neon`) |
+| Category | Delegate to **`fast_solve`** (`DeepSeek V4.1 Flash max`) | Keep on **Primary Frontier Model** (`Gemini Neon`) |
 | :--- | :--- | :--- |
-| **Codebase Exploration** | `repo_map`, multi-file `batch_read`, multi-pattern `batch_grep` | Cross-repo architecture design & subtle state invariants |
-| **Coding & Tests** | Scoped module summaries, unit test drafting, localized bug triage | Multi-file refactors, final edits, complex build/test orchestration |
-| **Security & Auditing** | High-recall clue scanning, sink/source enumeration across many files | False-positive triage, exploitability proof, patch verification |
-| **Documents & Research** | Paper/log/doc summarization, structured extraction, first drafts | Deep synthesis across conflicting sources & final decisions |
+| **Code & Tests (Read-Write)** | Scoped feature implementation, single/few-file bug fixes, refactors, unit tests, scripts, docs | Multi-module architecture design, complex build/test orchestration, final acceptance |
+| **Exploration & Auditing** | Bulk codebase/log/paper reading, multi-pattern searches, high-recall security clue scanning | False-positive triage, complex exploitability proofs, patch verification |
+| **Host / Non-File Work** | Skipped at Layer 0 in `0ms` (never calls Decision LLM) | General Q&A, terminal/git/docker commands, browser UI, external MCP tools |
 
 ---
 
-## 🛠️ Core MCP Tools & Monitor App
+## 🛠️ MCP Surface & Internal Sub-Agent Tools
 
-| Tool | Purpose | Key Behavior |
-| :--- | :--- | :--- |
-| `repo_map` | Instant directory & symbol map | Uses `rg` + Python AST (`class` / `def` / `async def`) to orient without serial `ls`/`find`. |
-| `batch_read` | Multi-file / line-range reader | Reads up to 50 files (`2 MB` cap); returns raw local text `<= 40 KB`, or `max` map-reduce when `> 40 KB` + `query`. |
-| `batch_grep` | Concurrent regex search | Runs multiple `ripgrep` patterns in parallel with context lines and optional `query` reduction. |
-| `fast_solve` | Scoped read-only sub-agent | Runs `low` Decision Gate → `max` Worker with SSE streaming, exact citations, and `local_required` fallback. |
-| `open_monitor` | Interactive MCP App UI | Launches **FASTAgent Monitor** (`544 KB` self-contained bundle) inside the chat/side pane. |
+| Exposed MCP Tool | Purpose |
+| :--- | :--- |
+| `fast_solve` | Unified entry point (`task`, `cwd`, `files`, `context`, `allow_write`, `skip_decision`). Runs Layer 0 → Layer 1 → Layer 2 autonomously. |
+| `open_monitor` | Launches the interactive **FASTAgent Monitor** MCP App (defaults to **DeepSeek Agent** runs, with toggle for historical local IO traces). |
+
+Inside `fast_solve`, DeepSeek V4.1 Flash `max` autonomously orchestrates:
+- `repo_map` — workspace directory tree + Python/JS/TS symbol map
+- `batch_grep` — concurrent `ripgrep` pattern search
+- `batch_read` — line-numbered multi-file/range reader
+- `edit_file` — atomic exact-target replacement inside `cwd` with unified diff
+- `write_file` — atomic file creation/overwrite inside `cwd` with unified diff (disabled when `allow_write=False`)
 
 ### Inside FASTAgent Monitor
 
-- **Run List & Filters**: Filter by tool, status (`ok`, `local_required`, `error`), or mode (`raw`, `reduced`, `solved`).
-- **Waterfall & Token Telemetry**: Inspect Decision latency, Worker latency, total duration, and prompt/completion/reasoning tokens.
-- **Full Trace Inspector**: View prompts, raw vs. reduced payloads, `reasoning_content`, and exact `file:line` citations.
-- **1-Click Neon A/B Comparison**: Re-run any `batch_read`, `batch_grep`, or `fast_solve` trace against headless `agy` (Gemini Neon) side-by-side and rate quality (`good` / `ok` / `bad`).
-
-### Observed Benchmark Snapshot
-
-In a live `fast_solve` A/B comparison on configuration validation analysis:
-- **FASTAgent (`DeepSeek V4.1 Flash low -> max`)**: **13.0s**
-- **Gemini Neon (`agy` headless baseline)**: **19.9s**
-- **Speedup**: **1.53x faster** with matching file-and-line citation accuracy.
+- **Default Agent-Only Filter**: Focuses on real DeepSeek runs (`仅看 DeepSeek Agent`) with one-click toggle to view historical local IO logs.
+- **Agent Trajectory & Diffs**: Inspect every tool call (`T1 repo_map`, `T2 batch_read`, `T3 edit_file`), execution time, and unified file diffs right in the inspector.
+- **Per-Turn Reasoning & 1-Click Neon A/B**: View `Layer 0` rule status, `Layer 1` Decision reasoning, `Layer 2` per-turn `reasoning_content`, and run head-to-head comparisons against `agy` (`gemini-4-neon-xhigh`).
 
 ---
 
@@ -103,7 +94,7 @@ cp config.example.json config.local.json
 export FASTAGENT_API_KEY="your-deepseek-compatible-api-key"
 ```
 
-Edit `config.local.json` to set your `base_url`, `model`, and optional `proxy`. `config.local.json` and `logs/` are gitignored by default.
+Edit `config.local.json` to set your `base_url`, `model`, `max_agent_turns`, and optional `proxy`. `config.local.json` and `logs/` are gitignored by default.
 
 ### 3. Register as an Antigravity Plugin (or Standard MCP)
 
@@ -129,12 +120,12 @@ Then ask your agent: `"Open FASTAgent Monitor"` (calls `open_monitor`).
 
 ---
 
-## 🔒 Security & Privacy Guarantees
+## 🔒 Security & Workspace Confinement
 
-- **Strictly Read-Only**: Zero write, edit, or arbitrary shell execution tools exposed to the LLM.
-- **Sensitive Path Protection**: `is_sensitive_path()` blocks `.env`, `.pem`, `.key`, `.p12`, `.pfx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.netrc`, `credentials`, and `secrets` from ever being read or sent to an external API.
-- **Credential Hygiene**: Supports `FASTAGENT_API_KEY` / `DEEPSEEK_API_KEY` env vars or macOS Keychain (`fastagent-deepseek`), never storing secrets in tracked config files.
-- **SSRF Guard**: Local HTTP endpoints are blocked unless `allow_local_http: true` is explicitly configured.
+- **No Shell Execution**: `fast_solve` has zero terminal/command execution tools; shell verification remains with the host model.
+- **Strict `cwd` Confinement**: All internal reads and writes resolve symlinks/relative paths and block anything escaping `cwd`.
+- **Sensitive Path Protection**: `.git/`, `.env`, `.pem`, `.key`, `.p12`, `.pfx`, `id_rsa`, `id_ed25519`, `.npmrc`, `.netrc`, `credentials`, and `secrets` are blocked for both reads and writes.
+- **Credential Hygiene**: Reads API keys from `FASTAGENT_API_KEY` / `DEEPSEEK_API_KEY` or macOS Keychain (`fastagent-deepseek`).
 
 ---
 

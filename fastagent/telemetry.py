@@ -129,6 +129,7 @@ def list_runs(
     limit: int = 50,
     tool_filter: str = "",
     status_filter: str = "",
+    llm_only: bool = False,
 ) -> dict:
     base = _logs_dir(config)
     events = _read_jsonl(base / "events.jsonl")
@@ -144,6 +145,7 @@ def list_runs(
     by_tool: dict[str, int] = {}
     fs_total = 0
     fs_sweet = 0
+    fs_rule_skipped = 0
     local_req = 0
     latencies: list[int] = []
     reason_tokens: list[int] = []
@@ -158,6 +160,8 @@ def list_runs(
             local_req += 1
         if tool == "fast_solve":
             fs_total += 1
+            if ev.get("decision") == "rule_skip":
+                fs_rule_skipped += 1
             if ev.get("route") == "deepseek" and st in {"ok", "partial"}:
                 fs_sweet += 1
         ms = ev.get("total_ms")
@@ -180,6 +184,8 @@ def list_runs(
     sf = status_filter.strip()
     cap = max(1, min(int(limit), 200))
     for ev in all_events:
+        if llm_only and ev.get("tool") != "fast_solve" and ev.get("route") != "deepseek":
+            continue
         if tf and ev.get("tool") != tf:
             continue
         if sf and ev.get("status") != sf:
@@ -194,13 +200,15 @@ def list_runs(
         if len(filtered) >= cap:
             break
 
+    fs_decided = max(0, fs_total - fs_rule_skipped)
     sorted_lat = sorted(latencies)
     kpis = {
         "total_runs": len(all_events),
         "by_tool": by_tool,
         "fast_solve_total": fs_total,
+        "rule_skipped_count": fs_rule_skipped,
         "sweet_spot_hits": fs_sweet,
-        "sweet_spot_rate": round((fs_sweet / fs_total) * 100, 1) if fs_total else None,
+        "sweet_spot_rate": round((fs_sweet / fs_decided) * 100, 1) if fs_decided else (round((fs_sweet / fs_total) * 100, 1) if fs_total else None),
         "local_required_count": local_req,
         "p50_ms": _percentile(sorted_lat, 0.50),
         "p95_ms": _percentile(sorted_lat, 0.95),

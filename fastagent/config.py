@@ -36,6 +36,7 @@ DEFAULT_CONFIG = {
         "api_key": "",
         "proxy": "",
         "max_concurrency": 6,
+        "max_agent_turns": 10,
         "chunk_chars": 24000,
         "timeout_seconds": 180,
         "total_timeout_seconds": 240,

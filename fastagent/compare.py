@@ -51,6 +51,8 @@ async def run_neon_compare(
     max_file_bytes = int(config.get("max_file_bytes", 524288))
     max_batch_bytes = int(config.get("max_batch_bytes", 2097152))
     file_specs = list(trace.get("file_specs") or [])[:50]
+    if not file_specs:
+        file_specs = list(trace.get("files_resolved") or [])[:20]
 
     ok_items: list[dict] = []
     if file_specs:
@@ -69,6 +71,9 @@ async def run_neon_compare(
         "Cite exact path:L<start>-L<end> spans where applicable.",
         f"Task:\n{task_text}",
     ]
+    cwd_text = str(trace.get("cwd") or "").strip()
+    if cwd_text:
+        prompt_parts.append(f"Workspace:\n{cwd_text}")
     ctx_preview = str(trace.get("context_preview") or "").strip()
     if ctx_preview:
         prompt_parts.append(f"Context:\n{ctx_preview}")

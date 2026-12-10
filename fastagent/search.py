@@ -107,6 +107,7 @@ async def batch_grep(
     max_matches_per_pattern: int = 50,
     context_lines: int = 2,
     query: str = "",
+    record_telemetry: bool = True,
 ) -> dict:
     start = time.monotonic()
     request_id = new_request_id()
@@ -207,39 +208,40 @@ async def batch_grep(
                     "reducer_usage": usage,
                     "elapsed_ms": total_ms,
                 }
-                record_run(
-                    config,
-                    {
-                        "request_id": request_id,
-                        "tool": "batch_grep",
-                        "route": "deepseek",
-                        "mode": "reduced",
-                        "status": "ok",
-                        "model": reduced.get("model", ""),
-                        "worker_effort": reduced.get("effort", ""),
-                        "total_ms": total_ms,
-                        "local_io_ms": local_io_ms,
-                        "worker_ms": timings.get("elapsed_ms"),
-                        "worker_ttfb_ms": timings.get("ttfb_ms"),
-                        "tok_per_s": timings.get("tok_per_s", 0.0),
-                        "total_input_bytes": total_bytes,
-                        "files_read": len(matched_files),
-                        "reasoning_tokens": usage.get("reasoning_tokens", 0),
-                        "completion_tokens": usage.get("completion_tokens", 0),
-                        "prompt_tokens": usage.get("prompt_tokens", 0),
-                        "worker_usage": usage,
-                    },
-                    {
-                        "query": query.strip(),
-                        "root": str(root_path),
-                        "glob": glob.strip(),
-                        "patterns": clean_patterns,
-                        "files_resolved": matched_files,
-                        "findings": reduced["findings"],
-                        "chunk_reasoning": reduced.get("chunk_reasoning", []),
-                        "timings": timings,
-                    },
-                )
+                if record_telemetry:
+                    record_run(
+                        config,
+                        {
+                            "request_id": request_id,
+                            "tool": "batch_grep",
+                            "route": "deepseek",
+                            "mode": "reduced",
+                            "status": "ok",
+                            "model": reduced.get("model", ""),
+                            "worker_effort": reduced.get("effort", ""),
+                            "total_ms": total_ms,
+                            "local_io_ms": local_io_ms,
+                            "worker_ms": timings.get("elapsed_ms"),
+                            "worker_ttfb_ms": timings.get("ttfb_ms"),
+                            "tok_per_s": timings.get("tok_per_s", 0.0),
+                            "total_input_bytes": total_bytes,
+                            "files_read": len(matched_files),
+                            "reasoning_tokens": usage.get("reasoning_tokens", 0),
+                            "completion_tokens": usage.get("completion_tokens", 0),
+                            "prompt_tokens": usage.get("prompt_tokens", 0),
+                            "worker_usage": usage,
+                        },
+                        {
+                            "query": query.strip(),
+                            "root": str(root_path),
+                            "glob": glob.strip(),
+                            "patterns": clean_patterns,
+                            "files_resolved": matched_files,
+                            "findings": reduced["findings"],
+                            "chunk_reasoning": reduced.get("chunk_reasoning", []),
+                            "timings": timings,
+                        },
+                    )
                 return resp
             extra_status = reducer_status
         else:
@@ -271,26 +273,27 @@ async def batch_grep(
     }
     if extra_status:
         resp["reducer_status"] = extra_status
-    record_run(
-        config,
-        {
-            "request_id": request_id,
-            "tool": "batch_grep",
-            "route": "local",
-            "mode": mode,
-            "status": "ok",
-            "total_ms": total_ms,
-            "local_io_ms": local_io_ms,
-            "total_input_bytes": total_bytes,
-            "files_read": len(matched_files),
-        },
-        {
-            "query": query.strip(),
-            "root": str(root_path),
-            "glob": glob.strip(),
-            "patterns": clean_patterns,
-            "files_resolved": matched_files,
-            "matches": _summarize_matches_for_trace(results),
-        },
-    )
+    if record_telemetry:
+        record_run(
+            config,
+            {
+                "request_id": request_id,
+                "tool": "batch_grep",
+                "route": "local",
+                "mode": mode,
+                "status": "ok",
+                "total_ms": total_ms,
+                "local_io_ms": local_io_ms,
+                "total_input_bytes": total_bytes,
+                "files_read": len(matched_files),
+            },
+            {
+                "query": query.strip(),
+                "root": str(root_path),
+                "glob": glob.strip(),
+                "patterns": clean_patterns,
+                "files_resolved": matched_files,
+                "matches": _summarize_matches_for_trace(results),
+            },
+        )
     return resp

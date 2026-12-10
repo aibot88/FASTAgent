@@ -8,11 +8,12 @@ from pathlib import Path
 from unittest.mock import patch
 from fastagent.config import DEFAULT_CONFIG, is_sensitive_path
 from fastagent.compare import run_neon_compare
+from fastagent.editor import edit_file_scoped, write_file_scoped
 from fastagent.reader import batch_read, parse_file_spec
 from fastagent.reducer import chat_json_detailed, resolve_api_key
 from fastagent.repomap import repo_map
 from fastagent.search import batch_grep
-from fastagent.solver import fast_solve
+from fastagent.solver import fast_solve, prefilter_task
 from fastagent.telemetry import get_trace, list_runs, record_run, save_feedback
 
 
@@ -28,17 +29,57 @@ class FakeResponse:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
+    async def aread(self) -> bytes:
+        return json.dumps(self._payload).encode("utf-8")
+
     async def aiter_lines(self):
         if self.status_code >= 400:
             return
         choice = self._payload["choices"][0]
-        content = choice["message"]["content"]
+        msg = choice["message"]
+        content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
         usage = self._payload.get("usage")
-        mid = max(1, len(content) // 2)
-        chunks = [
-            {"choices": [{"delta": {"content": content[:mid]}, "finish_reason": None}]},
-            {"choices": [{"delta": {"content": content[mid:]}, "finish_reason": choice.get("finish_reason", "stop")}]},
-        ]
+        chunks = []
+        if content:
+            mid = max(1, len(content) // 2)
+            chunks.append({"choices": [{"delta": {"content": content[:mid]}, "finish_reason": None}]})
+            chunks.append(
+                {
+                    "choices": [
+                        {
+                            "delta": {"content": content[mid:]},
+                            "finish_reason": None if tool_calls else choice.get("finish_reason", "stop"),
+                        }
+                    ]
+                }
+            )
+        if tool_calls:
+            for idx, tc in enumerate(tool_calls):
+                chunks.append(
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": idx,
+                                            "id": tc["id"],
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc["function"]["name"],
+                                                "arguments": tc["function"]["arguments"],
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": choice.get("finish_reason", "tool_calls")
+                                if idx == len(tool_calls) - 1
+                                else None,
+                            }
+                        ]
+                    }
+                )
         if usage:
             chunks.append({"choices": [], "usage": usage})
         for c in chunks:
@@ -256,7 +297,7 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         fake_client = FakeAsyncClient([dec_resp])
         with patch.dict(os.environ, {"FASTAGENT_API_KEY": "sk-test"}):
             with patch("fastagent.solver.make_async_client", return_value=fake_client):
-                res = await fast_solve("Design system architecture and edit config", self.cfg)
+                res = await fast_solve("Design system architecture and edit config", self.cfg, cwd=str(self.root))
         self.assertEqual(res["route"], "neon")
         self.assertEqual(res["status"], "local_required")
         self.assertEqual(len(fake_client.calls), 1)
@@ -282,10 +323,194 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         fake_client = FakeAsyncClient([dec_resp, work_resp])
         with patch.dict(os.environ, {"FASTAGENT_API_KEY": "sk-test"}):
             with patch("fastagent.solver.make_async_client", return_value=fake_client):
-                res = await fast_solve("Analyze snippet", self.cfg)
+                res = await fast_solve("Read and analyze code snippet", self.cfg, cwd=str(self.root))
         self.assertEqual(res["route"], "neon")
         self.assertEqual(res["status"], "local_required")
         self.assertEqual(res["error"], "worker_http_500")
+
+    async def test_prefilter_rule_skip_zero_llm_calls(self):
+        ok1, r1 = prefilter_task("今天天气怎么样", "", None, "")
+        self.assertFalse(ok1)
+        self.assertEqual(r1, "no_workspace_or_files")
+        ok2, r2 = prefilter_task("打开网页点击登录按钮并截图", str(self.root), None, "")
+        self.assertFalse(ok2)
+        self.assertEqual(r2, "host_browser_or_external_tool_task")
+        ok3, r3 = prefilter_task("Read buggy.py and fix the off-by-one bug", str(self.root), None, "")
+        self.assertTrue(ok3)
+        self.assertEqual(r3, "sweet_spot_candidate")
+
+        fake_client = FakeAsyncClient([])
+        with patch.dict(os.environ, {"FASTAGENT_API_KEY": "sk-test"}):
+            with patch("fastagent.solver.make_async_client", return_value=fake_client):
+                res = await fast_solve("今天天气怎么样", self.cfg)
+        self.assertEqual(res["status"], "local_required")
+        self.assertEqual(res["decision"], "rule_skip")
+        self.assertEqual(len(fake_client.calls), 0)
+
+    def test_editor_scoped_edit_write_and_security(self):
+        target_file = self.root / "mod.py"
+        target_file.write_text("x = 1\ny = 1\n")
+        amb = edit_file_scoped("mod.py", "1", "2", self.root)
+        self.assertEqual(amb["status"], "ambiguous_target")
+        ok_edit = edit_file_scoped("mod.py", "x = 1", "x = 2", self.root)
+        self.assertEqual(ok_edit["status"], "ok")
+        self.assertIn("-x = 1", ok_edit["diff"])
+        self.assertIn("+x = 2", ok_edit["diff"])
+        self.assertEqual(target_file.read_text(), "x = 2\ny = 1\n")
+
+        ok_write = write_file_scoped("sub/new.py", "def hi():\n    return 1\n", self.root)
+        self.assertEqual(ok_write["status"], "ok")
+        self.assertTrue(ok_write["created"])
+        self.assertTrue((self.root / "sub" / "new.py").exists())
+
+        esc = write_file_scoped("../escape.py", "bad", self.root)
+        self.assertEqual(esc["status"], "outside_workspace")
+        env_blk = write_file_scoped(".env", "SECRET=1", self.root)
+        self.assertEqual(env_blk["status"], "denied_sensitive")
+        git_blk = edit_file_scoped(".git/config", "a", "b", self.root)
+        self.assertEqual(git_blk["status"], "denied_sensitive")
+
+    async def test_fast_solve_v2_multiturn_read_write_agent(self):
+        buggy = self.root / "buggy.py"
+        buggy.write_text("def add_one(x):\n    return x + 2\n")
+        dec_resp = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"route": "deepseek", "confidence": 0.95, "reason": "Scoped single-file bug fix."}
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            },
+        )
+        turn1 = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "tc1", "type": "function", "function": {"name": "repo_map", "arguments": "{}"}},
+                                {
+                                    "id": "tc2",
+                                    "type": "function",
+                                    "function": {"name": "batch_read", "arguments": json.dumps({"files": ["buggy.py"]})},
+                                },
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+            },
+        )
+        turn2 = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edit_file",
+                                        "arguments": json.dumps(
+                                            {"path": "buggy.py", "target": "return x + 2", "replacement": "return x + 1"}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+            },
+        )
+        turn3 = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "Fixed add_one in buggy.py:L1-L2."},
+                    }
+                ],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75},
+            },
+        )
+        fake_client = FakeAsyncClient([dec_resp, turn1, turn2, turn3])
+        with patch.dict(os.environ, {"FASTAGENT_API_KEY": "sk-test"}):
+            with patch("fastagent.solver.make_async_client", return_value=fake_client):
+                res = await fast_solve("Read buggy.py and fix the add_one bug", self.cfg, cwd=str(self.root))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["route"], "deepseek")
+        self.assertEqual(res["turns"], 3)
+        self.assertEqual(res["tool_calls_count"], 3)
+        self.assertEqual(buggy.read_text(), "def add_one(x):\n    return x + 1\n")
+        self.assertEqual(len(res["files_modified"]), 1)
+        self.assertEqual(res["files_modified"][0]["rel_path"], "buggy.py")
+        tr = get_trace(self.cfg, res["request_id"])
+        self.assertEqual(len(tr["agent_steps"]), 3)
+        self.assertEqual(len(tr["files_modified"]), 1)
+        listed = list_runs(self.cfg)
+        self.assertEqual(listed["kpis"]["total_runs"], 1)
+
+    async def test_fast_solve_v2_allow_write_false_omits_write_tools(self):
+        (self.root / "a.py").write_text("x = 1\n")
+        dec_resp = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"route": "deepseek", "confidence": 0.9, "reason": "Read-only code review."}
+                            )
+                        },
+                    }
+                ],
+                "usage": {"total_tokens": 20},
+            },
+        )
+        turn1 = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "Reviewed a.py:L1."},
+                    }
+                ],
+                "usage": {"total_tokens": 20},
+            },
+        )
+        fake_client = FakeAsyncClient([dec_resp, turn1])
+        with patch.dict(os.environ, {"FASTAGENT_API_KEY": "sk-test"}):
+            with patch("fastagent.solver.make_async_client", return_value=fake_client):
+                res = await fast_solve(
+                    "Read a.py and summarize it",
+                    self.cfg,
+                    cwd=str(self.root),
+                    allow_write=False,
+                )
+        self.assertEqual(res["status"], "ok")
+        tool_names = [t["function"]["name"] for t in fake_client.calls[1]["json"]["tools"]]
+        self.assertIn("repo_map", tool_names)
+        self.assertIn("batch_read", tool_names)
+        self.assertNotIn("edit_file", tool_names)
+        self.assertNotIn("write_file", tool_names)
 
     async def test_batch_grep_and_repo_map(self):
         sub = self.root / "pkg"

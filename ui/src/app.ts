@@ -27,6 +27,10 @@ type RunEvent = {
   total_input_bytes?: number;
   files_requested?: number;
   files_read?: number;
+  turns?: number;
+  tool_calls_count?: number;
+  files_modified_count?: number;
+  allow_write?: boolean;
   reasoning_tokens?: number;
   completion_tokens?: number;
   prompt_tokens?: number;
@@ -40,6 +44,7 @@ type Kpis = {
   total_runs: number;
   by_tool: Record<string, number>;
   fast_solve_total: number;
+  rule_skipped_count?: number;
   sweet_spot_hits: number;
   sweet_spot_rate: number | null;
   local_required_count: number;
@@ -92,6 +97,20 @@ type TraceDoc = {
   feedback?: { label: string; note: string; ts: string };
   comparisons?: Comparison[];
   error?: string;
+  cwd?: string;
+  allow_write?: boolean;
+  rule_reason?: string;
+  turn_reasoning?: Array<{ turn: number; reasoning: string }>;
+  agent_steps?: Array<{
+    turn: number;
+    tool: string;
+    args?: Record<string, unknown>;
+    status: string;
+    elapsed_ms?: number;
+    summary?: string;
+    diff?: string;
+  }>;
+  files_modified?: Array<{ path: string; rel_path: string; action: string; diff?: string }>;
   root?: string;
   glob?: string;
   patterns?: string[];
@@ -109,6 +128,7 @@ const state = {
   trace: null as TraceDoc | null,
   activeTab: "result" as "result" | "reasoning" | "compare",
   autoRefresh: true,
+  llmOnly: true,
   toolFilter: "",
   statusFilter: "",
   baselineModel: "gemini-4-neon-xhigh",
@@ -216,11 +236,17 @@ function renderRunList(): string {
     .map((ev) => {
       const sel = ev.request_id === state.selectedId ? "run-row selected" : "run-row";
       const routeTag =
-        ev.tool === "fast_solve"
-          ? `${ev.route || "?"} ${ev.route === "deepseek" ? ev.worker_effort || "max" : ev.decision_effort || "low"}`
-          : ev.mode || "raw";
+        ev.decision === "rule_skip"
+          ? "规则跳过 0ms"
+          : ev.route === "deepseek"
+            ? `DeepSeek ${ev.worker_effort || "max"}${ev.turns ? ` · ${ev.turns}轮` : ""}${
+                ev.files_modified_count ? ` · 改${ev.files_modified_count}文件` : ""
+              }`
+            : ev.route === "local"
+              ? `本地 IO (${ev.mode || "raw"})`
+              : `交还 Neon`;
       const stCls =
-        ev.status === "ok"
+        ev.status === "ok" || ev.status === "partial"
           ? "badge ok"
           : ev.status === "local_required"
             ? "badge warn"
@@ -255,20 +281,23 @@ function parseFileLink(cite: string): string {
 function renderTraceResult(t: TraceDoc): string {
   const promptText = t.task || t.query || "(no task/query recorded)";
   const hasPrompt = Boolean((t.task || "").trim() || (t.query || "").trim());
-  const hasScope = Boolean(t.root || (t.patterns && t.patterns.length) || t.glob);
+  const scopeRoot = t.cwd || t.root || "";
+  const hasScope = Boolean(scopeRoot || (t.patterns && t.patterns.length) || t.glob || t.allow_write !== undefined);
   const files = t.files_resolved || [];
   const errs = t.file_errors || [];
   const cites = t.citations || [];
   const findings = t.findings || [];
   const matches = t.matches || [];
   const repoFiles = t.repo_files || [];
+  const modified = t.files_modified || [];
+  const steps = t.agent_steps || [];
   const toolName = t.event?.tool || "";
   const filesLabel =
     toolName === "batch_grep"
       ? "Matched Files"
       : toolName === "repo_map"
         ? "Mapped Files"
-        : "Files Read";
+        : "Files Touched";
   const repoMapText = repoFiles
     .map((rf) => {
       const syms = (rf.symbols || []).map((s) => `  ${s}`).join("\n");
@@ -286,8 +315,12 @@ function renderTraceResult(t: TraceDoc): string {
         ? `<div class="sec">
             <div class="sec-t">Scope</div>
             ${
-              t.root
-                ? `<div class="mono">${esc(t.root)}${t.glob ? ` · glob: <b>${esc(t.glob)}</b>` : ""}${
+              scopeRoot
+                ? `<div class="mono">${esc(scopeRoot)}${t.glob ? ` · glob: <b>${esc(t.glob)}</b>` : ""}${
+                    t.allow_write !== undefined
+                      ? ` · <span class="badge ${t.allow_write ? "ok" : "warn"}">${t.allow_write ? "read-write" : "read-only"}</span>`
+                      : ""
+                  }${
                     t.total_matching_files !== undefined
                       ? ` · ${t.returned_files ?? 0}/${t.total_matching_files} files${t.truncated ? " (truncated)" : ""}`
                       : ""
@@ -302,6 +335,38 @@ function renderTraceResult(t: TraceDoc): string {
                 : ""
             }
           </div>`
+        : ""
+    }
+    ${
+      modified.length
+        ? `<div class="sec"><div class="sec-t">Modified Files & Diffs (${modified.length})</div>${modified
+            .map(
+              (fm) =>
+                `<div class="card"><div class="mono" style="margin-bottom:4px"><button class="chip link-btn" data-open-file="${esc(
+                  fm.path
+                )}">${esc(fm.rel_path || fm.path)}</button> <span class="badge ok">${esc(
+                  fm.action
+                )}</span></div><pre class="code">${esc(fm.diff || "(no diff)")}</pre></div>`
+            )
+            .join("")}</div>`
+        : ""
+    }
+    ${
+      steps.length
+        ? `<div class="sec"><div class="sec-t">Agent Trajectory (${steps.length} tool calls)</div>${steps
+            .map(
+              (st) =>
+                `<div class="card"><div class="mono"><b>T${st.turn}</b> · <span class="badge tool">${esc(
+                  st.tool
+                )}</span> <span class="badge ${st.status === "ok" ? "ok" : "err"}">${esc(
+                  st.status
+                )}</span> <span class="muted">${esc(fmtMs(st.elapsed_ms))} · ${esc(
+                  st.summary || ""
+                )}</span></div><div class="mono muted" style="margin-top:3px">${esc(
+                  JSON.stringify(st.args || {})
+                )}</div></div>`
+            )
+            .join("")}</div>`
         : ""
     }
     ${
@@ -378,9 +443,15 @@ function renderTraceResult(t: TraceDoc): string {
 function renderTraceReasoning(t: TraceDoc): string {
   const ev = t.event;
   const chunks = t.chunk_reasoning || [];
+  const turnReasons = t.turn_reasoning || [];
   return `
+    ${
+      t.rule_reason
+        ? `<div class="sec"><div class="sec-t">Layer 0 Rule Gate</div><div class="muted">${esc(t.rule_reason)}</div></div>`
+        : ""
+    }
     <div class="sec">
-      <div class="sec-t">Decision (${esc(ev?.decision_effort || "low")}) — ${esc(ev?.decision || "—")} (${ev?.confidence ?? "—"})</div>
+      <div class="sec-t">Layer 1 Decision (${esc(ev?.decision_effort || "low")}) — ${esc(ev?.decision || "—")} (${ev?.confidence ?? "—"})</div>
       <div class="muted">${esc(ev?.reason || "—")}</div>
       ${
         t.decision_reasoning
@@ -389,13 +460,20 @@ function renderTraceReasoning(t: TraceDoc): string {
       }
     </div>
     <div class="sec">
-      <div class="sec-t">Worker (${esc(ev?.worker_effort || "max")}) Reasoning</div>
+      <div class="sec-t">Layer 2 Worker (${esc(ev?.worker_effort || "max")}) Reasoning</div>
       ${
-        t.worker_reasoning
-          ? `<pre class="code">${esc(t.worker_reasoning)}</pre>`
-          : chunks.length
-            ? chunks.map((c, i) => `<div class="muted">Chunk ${i + 1}</div><pre class="code">${esc(c)}</pre>`).join("")
-            : `<div class="muted">无 Worker 思考链原文</div>`
+        turnReasons.length
+          ? turnReasons
+              .map(
+                (tr) =>
+                  `<div class="muted">Turn ${tr.turn}</div><pre class="code">${esc(tr.reasoning)}</pre>`
+              )
+              .join("")
+          : t.worker_reasoning
+            ? `<pre class="code">${esc(t.worker_reasoning)}</pre>`
+            : chunks.length
+              ? chunks.map((c, i) => `<div class="muted">Chunk ${i + 1}</div><pre class="code">${esc(c)}</pre>`).join("")
+              : `<div class="muted">无 Worker 思考链原文</div>`
       }
     </div>
   `;
@@ -479,6 +557,8 @@ function renderInspector(): string {
   }
   const ev = t.event || ({} as RunEvent);
   const currentFb = t.feedback?.label || "";
+  const isLocalOnly = ev.route === "local";
+  const tab = isLocalOnly ? "result" : state.activeTab;
   return `
     <div class="inspector">
       <div class="insp-head">
@@ -486,29 +566,38 @@ function renderInspector(): string {
           <span class="mono"><b>#${esc(t.request_id)}</b></span>
           <span class="badge tool">${esc(ev.tool)}</span>
           <span class="mono muted">${esc(ev.model || "local")} · total ${esc(fmtMs(ev.total_ms))}</span>
+          ${ev.turns ? `<span class="mono muted">${ev.turns} turns</span>` : ""}
           ${ev.worker_ttfb_ms ? `<span class="mono muted">ttfb ${esc(fmtMs(ev.worker_ttfb_ms))}</span>` : ""}
           ${ev.tok_per_s ? `<span class="mono muted">${ev.tok_per_s} tok/s</span>` : ""}
         </div>
         <button id="btn-close-insp" class="btn small">关闭</button>
       </div>
-      <div class="fb-bar">
-        <button class="btn small ${currentFb === "win" ? "active-ok" : ""}" data-fb="win">👍 胜出</button>
-        <button class="btn small ${currentFb === "route_wrong" ? "active-err" : ""}" data-fb="route_wrong">👎 路由误判</button>
-        <button class="btn small ${currentFb === "missing_context" ? "active-err" : ""}" data-fb="missing_context">👎 缺文件</button>
-        <button class="btn small ${currentFb === "quality_gap" ? "active-err" : ""}" data-fb="quality_gap">👎 质量差距</button>
-        <input id="fb-note" type="text" placeholder="归因备注（可选）" value="${esc(t.feedback?.note || "")}" />
-        ${state.feedbackStatus ? `<span class="muted">${esc(state.feedbackStatus)}</span>` : ""}
-      </div>
+      ${
+        isLocalOnly
+          ? ""
+          : `<div class="fb-bar">
+              <button class="btn small ${currentFb === "win" ? "active-ok" : ""}" data-fb="win">👍 胜出</button>
+              <button class="btn small ${currentFb === "route_wrong" ? "active-err" : ""}" data-fb="route_wrong">👎 路由误判</button>
+              <button class="btn small ${currentFb === "missing_context" ? "active-err" : ""}" data-fb="missing_context">👎 缺文件</button>
+              <button class="btn small ${currentFb === "quality_gap" ? "active-err" : ""}" data-fb="quality_gap">👎 质量差距</button>
+              <input id="fb-note" type="text" placeholder="归因备注（可选）" value="${esc(t.feedback?.note || "")}" />
+              ${state.feedbackStatus ? `<span class="muted">${esc(state.feedbackStatus)}</span>` : ""}
+            </div>`
+      }
       <div class="tabs">
-        <button class="tab ${state.activeTab === "result" ? "active" : ""}" data-tab="result">结果与引用</button>
-        <button class="tab ${state.activeTab === "reasoning" ? "active" : ""}" data-tab="reasoning">思考链</button>
-        <button class="tab ${state.activeTab === "compare" ? "active" : ""}" data-tab="compare">Neon A/B 对比 (${(t.comparisons || []).length})</button>
+        <button class="tab ${tab === "result" ? "active" : ""}" data-tab="result">结果与引用</button>
+        ${
+          isLocalOnly
+            ? ""
+            : `<button class="tab ${tab === "reasoning" ? "active" : ""}" data-tab="reasoning">思考链</button>
+               <button class="tab ${tab === "compare" ? "active" : ""}" data-tab="compare">Neon A/B 对比 (${(t.comparisons || []).length})</button>`
+        }
       </div>
       <div class="tab-body">
         ${
-          state.activeTab === "result"
+          tab === "result"
             ? renderTraceResult(t)
-            : state.activeTab === "reasoning"
+            : tab === "reasoning"
               ? renderTraceReasoning(t)
               : renderTraceCompare(t)
         }
@@ -528,6 +617,7 @@ function render(): void {
           <b>FASTAgent Monitor</b>
         </div>
         <div class="controls">
+          <button id="btn-llm-only" class="btn small ${state.llmOnly ? "primary" : ""}">${state.llmOnly ? "仅看 DeepSeek Agent" : "全部（含本地IO）"}</button>
           <select id="filter-tool">
             <option value="" ${state.toolFilter === "" ? "selected" : ""}>All Tools</option>
             <option value="fast_solve" ${state.toolFilter === "fast_solve" ? "selected" : ""}>fast_solve</option>
@@ -563,6 +653,7 @@ async function fetchRuns(): Promise<void> {
         limit: 50,
         tool_filter: state.toolFilter,
         status_filter: state.statusFilter,
+        llm_only: state.llmOnly,
       },
     });
     const data = extractPayload(res);
@@ -684,6 +775,10 @@ async function openFileInPane(filePath: string): Promise<void> {
 }
 
 function bindEvents(): void {
+  document.getElementById("btn-llm-only")?.addEventListener("click", () => {
+    state.llmOnly = !state.llmOnly;
+    void fetchRuns();
+  });
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     void fetchRuns();
   });
