@@ -153,6 +153,7 @@ def list_runs(
     status_filter: str = "",
     llm_only: bool = False,
     stage_filter: str = "",
+    deepseek_only: bool = False,
 ) -> dict:
     base = _logs_dir(config)
     events = _read_jsonl(base / "events.jsonl")
@@ -165,11 +166,16 @@ def list_runs(
     comp_map = _read_comparisons_map(base)
 
     all_events = list(reversed(events))
-    scoped_events = [
-        ev
-        for ev in all_events
-        if not llm_only or ev.get("tool") == "fast_solve" or ev.get("route") == "deepseek"
-    ]
+    if deepseek_only:
+        scoped_events = [ev for ev in all_events if ev.get("route") == "deepseek"]
+    elif llm_only:
+        scoped_events = [
+            ev
+            for ev in all_events
+            if ev.get("tool") == "fast_solve" or ev.get("route") == "deepseek"
+        ]
+    else:
+        scoped_events = all_events
     scoped_rids = {str(ev.get("request_id", "")) for ev in scoped_events}
 
     by_tool: dict[str, int] = {}
@@ -178,17 +184,10 @@ def list_runs(
     fs_rule_skipped = 0
     fs_dec_rejected = 0
     fs_agent_err = 0
-    write_runs = 0
     local_req = 0
-    latencies: list[int] = []
-    reason_tokens: list[int] = []
-    speeds: list[float] = []
-    turn_vals: list[int] = []
-    fb_counts: dict[str, int] = {}
 
-    for ev in scoped_events:
+    for ev in all_events:
         tool = str(ev.get("tool", "unknown"))
-        by_tool[tool] = by_tool.get(tool, 0) + 1
         st = str(ev.get("status", ""))
         stage = _derive_stage(ev)
         if st == "local_required":
@@ -203,13 +202,25 @@ def list_runs(
                 fs_sweet += 1
             elif stage == "agent_err":
                 fs_agent_err += 1
+
+    write_runs = 0
+    latencies: list[int] = []
+    reason_tokens: list[int] = []
+    speeds: list[float] = []
+    turn_vals: list[int] = []
+    fb_counts: dict[str, int] = {}
+
+    for ev in scoped_events:
+        tool = str(ev.get("tool", "unknown"))
+        by_tool[tool] = by_tool.get(tool, 0) + 1
+        stage = _derive_stage(ev)
         if (ev.get("files_modified_count") or 0) > 0:
             write_runs += 1
         turns = ev.get("turns")
         if isinstance(turns, int) and turns > 0:
             turn_vals.append(turns)
         ms = ev.get("total_ms")
-        if isinstance(ms, int) and ms >= 0 and (not llm_only or stage != "rule_skip"):
+        if isinstance(ms, int) and ms >= 0 and (not (llm_only or deepseek_only) or stage != "rule_skip"):
             latencies.append(ms)
         rt = ev.get("reasoning_tokens")
         if isinstance(rt, int) and rt > 0:
@@ -230,7 +241,12 @@ def list_runs(
     sf = status_filter.strip()
     stf = stage_filter.strip()
     cap = max(1, min(int(limit), 200))
-    for ev in scoped_events:
+    source_events = (
+        all_events
+        if stf in {"rule_skip", "decision_reject", "agent_err", "local_io"}
+        else scoped_events
+    )
+    for ev in source_events:
         stage = _derive_stage(ev)
         if tf and ev.get("tool") != tf:
             continue
@@ -238,6 +254,9 @@ def list_runs(
             continue
         if stf == "write_runs":
             if (ev.get("files_modified_count") or 0) <= 0:
+                continue
+        elif stf == "read_runs":
+            if (ev.get("files_modified_count") or 0) > 0:
                 continue
         elif stf and stage != stf:
             continue

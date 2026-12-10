@@ -38,9 +38,9 @@ def monitor_html() -> str:
 
 
 @mcp.tool(name="open_monitor", title="FASTAgent Monitor", meta=PANE_META)
-def open_monitor(limit: int = 50, llm_only: bool = True) -> dict[str, Any]:
+def open_monitor(limit: int = 50, deepseek_only: bool = True) -> dict[str, Any]:
     """Open the FASTAgent Monitor dashboard showing DeepSeek Agent runs, trajectories, diffs, reasoning chains, and Neon A/B comparisons."""
-    return list_runs(config, limit=limit, llm_only=llm_only)
+    return list_runs(config, limit=limit, deepseek_only=deepseek_only)
 
 
 @mcp.tool(meta=APP_ONLY_META)
@@ -48,8 +48,9 @@ def app_list_runs(
     limit: int = 50,
     tool_filter: str = "",
     status_filter: str = "",
-    llm_only: bool = True,
+    llm_only: bool = False,
     stage_filter: str = "",
+    deepseek_only: bool = True,
 ) -> dict[str, Any]:
     """Internal app-only tool to list FASTAgent runs and KPIs."""
     return list_runs(
@@ -59,6 +60,7 @@ def app_list_runs(
         status_filter=status_filter,
         llm_only=llm_only,
         stage_filter=stage_filter,
+        deepseek_only=deepseek_only,
     )
 
 

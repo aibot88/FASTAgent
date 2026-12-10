@@ -153,7 +153,7 @@ const state = {
   trace: null as TraceDoc | null,
   activeTab: "result" as "result" | "reasoning" | "compare",
   autoRefresh: true,
-  llmOnly: true,
+  deepseekOnly: true,
   stageFilter: "",
   baselineModel: "gemini-4-neon-xhigh",
   comparing: false,
@@ -296,7 +296,11 @@ function renderKpis(): string {
 
 function renderRunList(): string {
   if (!state.runs.length) {
-    return `<div class="empty">当前筛选下暂无记录。调用 fast_solve 后这里会自动刷新。</div>`;
+    return `<div class="empty">${
+      state.deepseekOnly
+        ? "暂无 DeepSeek 执行记录。命中甜区并由 DeepSeek 处理的任务会自动显示在此处。"
+        : "当前筛选下暂无记录。"
+    }</div>`;
   }
   return state.runs
     .map((ev) => {
@@ -741,14 +745,25 @@ function render(): void {
           <b>FASTAgent Monitor</b>
         </div>
         <div class="controls">
-          <button id="btn-llm-only" class="btn small ${state.llmOnly ? "primary" : ""}">${state.llmOnly ? "仅看 DeepSeek Agent" : "全部（含本地IO）"}</button>
+          <button id="btn-deepseek-only" class="btn small ${state.deepseekOnly ? "primary" : ""}">${state.deepseekOnly ? "仅看 DeepSeek 执行" : "显示全部（含交还 Neon）"}</button>
           <select id="filter-stage">
-            <option value="" ${state.stageFilter === "" ? "selected" : ""}>全部阶段</option>
-            <option value="agent_ok" ${state.stageFilter === "agent_ok" ? "selected" : ""}>L2 DeepSeek 成功</option>
-            <option value="write_runs" ${state.stageFilter === "write_runs" ? "selected" : ""}>L2 写文件任务</option>
-            <option value="decision_reject" ${state.stageFilter === "decision_reject" ? "selected" : ""}>L1 交还 Neon</option>
-            <option value="rule_skip" ${state.stageFilter === "rule_skip" ? "selected" : ""}>L0 规则跳过</option>
-            <option value="agent_err" ${state.stageFilter === "agent_err" ? "selected" : ""}>L2 报错/超时</option>
+            ${
+              state.deepseekOnly
+                ? `
+                  <option value="" ${state.stageFilter === "" ? "selected" : ""}>全部 DeepSeek</option>
+                  <option value="write_runs" ${state.stageFilter === "write_runs" ? "selected" : ""}>写文件任务</option>
+                  <option value="read_runs" ${state.stageFilter === "read_runs" ? "selected" : ""}>纯读/分析任务</option>
+                `
+                : `
+                  <option value="" ${state.stageFilter === "" ? "selected" : ""}>全部阶段</option>
+                  <option value="agent_ok" ${state.stageFilter === "agent_ok" ? "selected" : ""}>L2 DeepSeek 成功</option>
+                  <option value="write_runs" ${state.stageFilter === "write_runs" ? "selected" : ""}>L2 写文件任务</option>
+                  <option value="decision_reject" ${state.stageFilter === "decision_reject" ? "selected" : ""}>L1 交还 Neon</option>
+                  <option value="rule_skip" ${state.stageFilter === "rule_skip" ? "selected" : ""}>L0 规则跳过</option>
+                  <option value="agent_err" ${state.stageFilter === "agent_err" ? "selected" : ""}>L2 报错/超时</option>
+                  <option value="local_io" ${state.stageFilter === "local_io" ? "selected" : ""}>历史本地 IO</option>
+                `
+            }
           </select>
           <button id="btn-auto" class="btn small">${state.autoRefresh ? "自动刷新: ON" : "自动刷新: OFF"}</button>
           <button id="btn-refresh" class="btn small">刷新</button>
@@ -771,7 +786,7 @@ async function fetchRuns(): Promise<void> {
       name: "app_list_runs",
       arguments: {
         limit: 50,
-        llm_only: state.llmOnly,
+        deepseek_only: state.deepseekOnly,
         stage_filter: state.stageFilter,
       },
     });
@@ -897,8 +912,14 @@ async function openFileInPane(filePath: string): Promise<void> {
 }
 
 function bindEvents(): void {
-  document.getElementById("btn-llm-only")?.addEventListener("click", () => {
-    state.llmOnly = !state.llmOnly;
+  document.getElementById("btn-deepseek-only")?.addEventListener("click", () => {
+    state.deepseekOnly = !state.deepseekOnly;
+    if (
+      state.deepseekOnly &&
+      ["rule_skip", "decision_reject", "agent_err", "local_io"].includes(state.stageFilter)
+    ) {
+      state.stageFilter = "";
+    }
     void fetchRuns();
   });
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
