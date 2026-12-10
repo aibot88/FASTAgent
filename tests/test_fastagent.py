@@ -301,6 +301,16 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("util.js", combined)
         self.assertNotIn(".env", combined)
 
+        grep_trace = get_trace(self.cfg, grep_res["request_id"])
+        self.assertEqual(grep_trace["root"], str(self.root.resolve()))
+        self.assertEqual(grep_trace["patterns"], ["Auth", "parseToken"])
+        resolved_names = {Path(p).name for p in grep_trace["files_resolved"]}
+        self.assertEqual(resolved_names, {"mod.py", "util.js"})
+        self.assertEqual(len(grep_trace["matches"]), 2)
+        self.assertGreaterEqual(grep_trace["matches"][0]["match_lines"], 1)
+        self.assertIn("Auth", grep_trace["matches"][0]["preview"])
+        self.assertIn("parseToken", grep_trace["matches"][1]["preview"])
+
         map_res = await repo_map(str(self.root), self.cfg)
         paths = {f["path"]: f["symbols"] for f in map_res["files"]}
         self.assertIn("pkg/mod.py", paths)
@@ -309,6 +319,11 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pkg/util.js", paths)
         self.assertIn("parseToken (L1)", paths["pkg/util.js"])
         self.assertNotIn(".env", paths)
+
+        map_trace = get_trace(self.cfg, map_res["request_id"])
+        self.assertEqual(map_trace["root"], str(self.root.resolve()))
+        self.assertIn(str((sub / "mod.py").resolve()), map_trace["files_resolved"])
+        self.assertTrue(any(rf["path"] == "pkg/mod.py" for rf in map_trace["repo_files"]))
 
     def test_telemetry_retention_kpis_and_feedback(self):
         self.cfg["telemetry"]["max_traces"] = 2

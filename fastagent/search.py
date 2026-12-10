@@ -1,4 +1,5 @@
 import asyncio
+import re
 import shutil
 import time
 from pathlib import Path
@@ -20,11 +21,66 @@ DEFAULT_EXCLUDES = [
 ]
 
 
+_MATCH_LINE_RE = re.compile(r"^(.+?):(\d+):")
+
+
 def _resolve_rg(config: dict) -> str | None:
     configured = str(config.get("rg_command", "") or "").strip()
     if configured and Path(configured).exists():
         return configured
     return shutil.which("rg")
+
+
+def _extract_matched_files(results: list[dict], root: Path, limit: int = 100) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for r in results:
+        for line in r.get("output", "").splitlines():
+            if line == "--":
+                continue
+            m = _MATCH_LINE_RE.match(line)
+            if not m:
+                continue
+            resolved = (root / m.group(1)).resolve()
+            if is_sensitive_path(resolved):
+                continue
+            s = str(resolved)
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _summarize_matches_for_trace(
+    results: list[dict],
+    max_chars_per_pattern: int = 4000,
+    max_total_chars: int = 16000,
+) -> list[dict]:
+    out: list[dict] = []
+    remaining = max_total_chars
+    for r in results:
+        text = r.get("output", "")
+        match_lines = sum(1 for line in text.splitlines() if _MATCH_LINE_RE.match(line))
+        cap = min(max_chars_per_pattern, max(0, remaining))
+        if cap == 0:
+            preview = "... [trace preview truncated]" if text else ""
+        elif len(text) > cap:
+            preview = text[:cap] + "\n... [trace preview truncated]"
+        else:
+            preview = text
+        remaining = max(0, remaining - len(preview))
+        out.append(
+            {
+                "pattern": r["pattern"],
+                "status": r["status"],
+                "bytes": r["bytes"],
+                "match_lines": match_lines,
+                "preview": preview,
+            }
+        )
+    return out
 
 
 def _filter_sensitive_lines(text: str, root: Path) -> str:
@@ -125,6 +181,7 @@ async def batch_grep(
     results = await asyncio.gather(*(run_pattern(p) for p in clean_patterns))
     local_io_ms = round((time.monotonic() - io_t0) * 1000)
     total_bytes = sum(r["bytes"] for r in results)
+    matched_files = _extract_matched_files(results, root_path)
 
     if total_bytes > raw_limit and query.strip():
         items = [
@@ -166,6 +223,7 @@ async def batch_grep(
                         "worker_ttfb_ms": timings.get("ttfb_ms"),
                         "tok_per_s": timings.get("tok_per_s", 0.0),
                         "total_input_bytes": total_bytes,
+                        "files_read": len(matched_files),
                         "reasoning_tokens": usage.get("reasoning_tokens", 0),
                         "completion_tokens": usage.get("completion_tokens", 0),
                         "prompt_tokens": usage.get("prompt_tokens", 0),
@@ -174,7 +232,9 @@ async def batch_grep(
                     {
                         "query": query.strip(),
                         "root": str(root_path),
+                        "glob": glob.strip(),
                         "patterns": clean_patterns,
+                        "files_resolved": matched_files,
                         "findings": reduced["findings"],
                         "chunk_reasoning": reduced.get("chunk_reasoning", []),
                         "timings": timings,
@@ -222,11 +282,15 @@ async def batch_grep(
             "total_ms": total_ms,
             "local_io_ms": local_io_ms,
             "total_input_bytes": total_bytes,
+            "files_read": len(matched_files),
         },
         {
             "query": query.strip(),
             "root": str(root_path),
+            "glob": glob.strip(),
             "patterns": clean_patterns,
+            "files_resolved": matched_files,
+            "matches": _summarize_matches_for_trace(results),
         },
     )
     return resp

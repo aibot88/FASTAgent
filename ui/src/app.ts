@@ -92,6 +92,14 @@ type TraceDoc = {
   feedback?: { label: string; note: string; ts: string };
   comparisons?: Comparison[];
   error?: string;
+  root?: string;
+  glob?: string;
+  patterns?: string[];
+  matches?: Array<{ pattern: string; status: string; bytes: number; match_lines?: number; preview?: string }>;
+  total_matching_files?: number;
+  returned_files?: number;
+  truncated?: boolean;
+  repo_files?: Array<{ path: string; bytes: number; symbols?: string[] }>;
 };
 
 const state = {
@@ -246,18 +254,59 @@ function parseFileLink(cite: string): string {
 
 function renderTraceResult(t: TraceDoc): string {
   const promptText = t.task || t.query || "(no task/query recorded)";
+  const hasPrompt = Boolean((t.task || "").trim() || (t.query || "").trim());
+  const hasScope = Boolean(t.root || (t.patterns && t.patterns.length) || t.glob);
   const files = t.files_resolved || [];
   const errs = t.file_errors || [];
   const cites = t.citations || [];
   const findings = t.findings || [];
+  const matches = t.matches || [];
+  const repoFiles = t.repo_files || [];
+  const toolName = t.event?.tool || "";
+  const filesLabel =
+    toolName === "batch_grep"
+      ? "Matched Files"
+      : toolName === "repo_map"
+        ? "Mapped Files"
+        : "Files Read";
+  const repoMapText = repoFiles
+    .map((rf) => {
+      const syms = (rf.symbols || []).map((s) => `  ${s}`).join("\n");
+      return syms ? `${rf.path} (${rf.bytes} B)\n${syms}` : `${rf.path} (${rf.bytes} B)`;
+    })
+    .join("\n");
   return `
-    <div class="sec">
-      <div class="sec-t">Task / Query</div>
-      <pre class="code">${esc(promptText)}</pre>
-    </div>
+    ${
+      hasPrompt || !hasScope
+        ? `<div class="sec"><div class="sec-t">Task / Query</div><pre class="code">${esc(promptText)}</pre></div>`
+        : ""
+    }
+    ${
+      hasScope
+        ? `<div class="sec">
+            <div class="sec-t">Scope</div>
+            ${
+              t.root
+                ? `<div class="mono">${esc(t.root)}${t.glob ? ` · glob: <b>${esc(t.glob)}</b>` : ""}${
+                    t.total_matching_files !== undefined
+                      ? ` · ${t.returned_files ?? 0}/${t.total_matching_files} files${t.truncated ? " (truncated)" : ""}`
+                      : ""
+                  }</div>`
+                : ""
+            }
+            ${
+              t.patterns?.length
+                ? `<div class="sec-t" style="margin-top:6px">Patterns (${t.patterns.length})</div><div class="chips">${t.patterns
+                    .map((p) => `<span class="chip mono">${esc(p)}</span>`)
+                    .join("")}</div>`
+                : ""
+            }
+          </div>`
+        : ""
+    }
     ${
       files.length
-        ? `<div class="sec"><div class="sec-t">Files Read (${files.length})</div><div class="chips">${files
+        ? `<div class="sec"><div class="sec-t">${filesLabel} (${files.length})</div><div class="chips">${files
             .map(
               (f) =>
                 `<button class="chip link-btn" data-open-file="${esc(f)}">${esc(f.split("/").slice(-2).join("/"))}</button>`
@@ -275,6 +324,27 @@ function renderTraceResult(t: TraceDoc): string {
     ${
       t.answer
         ? `<div class="sec"><div class="sec-t">Answer</div><pre class="code">${esc(t.answer)}</pre></div>`
+        : ""
+    }
+    ${
+      matches.length
+        ? `<div class="sec"><div class="sec-t">Grep Matches (${matches.length})</div>${matches
+            .map(
+              (m) =>
+                `<div class="card"><div class="mono" style="margin-bottom:4px"><b>${esc(m.pattern)}</b> <span class="badge ${
+                  m.status === "ok" ? "ok" : "err"
+                }">${esc(m.status)}</span> <span class="muted">${m.match_lines ?? 0} hits · ${m.bytes} B</span></div><pre class="code">${esc(
+                  m.preview || "(no matches)"
+                )}</pre></div>`
+            )
+            .join("")}</div>`
+        : toolName === "batch_grep" && !findings.length
+          ? `<div class="sec"><div class="muted">此历史 Trace 仅记录了搜索参数（共匹配 ${t.event?.total_input_bytes ?? 0} B），未保存原始命中文本；新执行的 batch_grep 将自动展示匹配预览。</div></div>`
+          : ""
+    }
+    ${
+      repoFiles.length
+        ? `<div class="sec"><div class="sec-t">Repo Map (${repoFiles.length})</div><pre class="code">${esc(repoMapText)}</pre></div>`
         : ""
     }
     ${

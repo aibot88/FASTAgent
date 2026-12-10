@@ -178,6 +178,9 @@ async def repo_map(
             "root": str(root_path),
             "total_matching_files": len(filtered),
             "returned_files": len(kept_entries),
+            "truncated": truncated_count > 0 or byte_truncated,
+            "files_resolved": [str(root_path / e["path"]) for e in kept_entries[:100]],
+            "repo_files": kept_entries[:100],
         },
     )
     return {
