@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -365,6 +366,17 @@ async def fast_solve(
         return _finish(
             {"route": "neon", "status": "local_required", "error": "invalid_or_oversized_task"},
             trace_data={"task": clean_task[:2000], "cwd": clean_cwd, "file_specs": file_specs},
+        )
+
+    if os.environ.get("FASTAGENT_DISABLE_RECURSION") == "1":
+        return _finish(
+            {
+                "route": "neon",
+                "status": "local_required",
+                "decision": "rule_skip",
+                "reason": "compare_recursion_guard",
+            },
+            trace_data={"task": clean_task, "cwd": clean_cwd, "file_specs": file_specs},
         )
 
     workspace_root: Path | None = None

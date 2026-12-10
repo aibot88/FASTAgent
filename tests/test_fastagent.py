@@ -819,6 +819,102 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
                 cancelled = await cancel_neon_compare(started2["cmp_id"])
                 self.assertEqual(cancelled["status"], "cancelled")
 
+    async def test_compare_three_modes_and_recursion_guard(self):
+        with patch.dict(os.environ, {"FASTAGENT_DISABLE_RECURSION": "1"}):
+            guard_res = await fast_solve("Read a.py and fix bug", self.cfg, cwd=str(self.root))
+        self.assertEqual(guard_res["decision"], "rule_skip")
+        self.assertEqual(guard_res["reason"], "compare_recursion_guard")
+
+        big_path = str(self.root / "big.py")
+        (self.root / "big.py").write_text("line1\nline2\n")
+        record_run(
+            self.cfg,
+            {"request_id": "eeeeee01", "tool": "fast_solve", "route": "deepseek", "status": "ok", "total_ms": 5000},
+            {
+                "task": "Audit big.py across workspace",
+                "cwd": str(self.root),
+                "files_resolved": [big_path],
+                "answer": "big.py:L1-L2",
+            },
+        )
+
+        captured = []
+
+        class FakeStream:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            async def readline(self):
+                if not self._lines:
+                    return b""
+                return self._lines.pop(0)
+
+            async def read(self):
+                return b""
+
+        class FakeReadonlyProc:
+            returncode = 0
+            pid = 99995
+
+            def __init__(self):
+                self.stdout = FakeStream(
+                    [
+                        (json.dumps({"event": "init"}) + "\n").encode(),
+                        (
+                            json.dumps(
+                                {
+                                    "event": "step_update",
+                                    "step_update": {
+                                        "step_type": "tool",
+                                        "state": "DONE",
+                                        "tool_name": "read_file",
+                                        "duration_seconds": 0.25,
+                                        "tool_info": {"parameters": {"Path": big_path}},
+                                    },
+                                }
+                            )
+                            + "\n"
+                        ).encode(),
+                        (
+                            json.dumps(
+                                {
+                                    "event": "result",
+                                    "result": {"status": "SUCCESS", "response": "Verified big.py:L1", "duration_seconds": 2.0, "num_turns": 2, "usage": {}},
+                                }
+                            )
+                            + "\n"
+                        ).encode(),
+                    ]
+                )
+                self.stderr = FakeStream([])
+
+            async def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_exec(*args, **kwargs):
+            captured.append((args, kwargs))
+            return FakeReadonlyProc()
+
+        with patch("fastagent.compare._resolve_agy", return_value="/usr/bin/true"):
+            with patch("fastagent.compare.asyncio.create_subprocess_exec", side_effect=fake_exec):
+                ro_cmp = await run_neon_compare("eeeeee01", self.cfg)
+        self.assertEqual(ro_cmp["compare_mode"], "agent_readonly")
+        self.assertEqual(ro_cmp["neon_tool_calls_count"], 1)
+        self.assertEqual(ro_cmp["neon_tool_calls"][0]["tool"], "read_file")
+        args0, kwargs0 = captured[0]
+        self.assertIn("--add-dir", args0)
+        self.assertIn(str(self.root.resolve()), args0)
+        self.assertIn("--settings", args0)
+        settings_val = json.loads(args0[args0.index("--settings") + 1])
+        self.assertIn("command(rg)", settings_val["permissions"]["allow"])
+        self.assertIn("write_file(*)", settings_val["permissions"]["deny"])
+        self.assertIn("mcp(*)", settings_val["permissions"]["deny"])
+        self.assertEqual(kwargs0["env"]["FASTAGENT_DISABLE_RECURSION"], "1")
+        self.assertNotIn("L1: line1", args0[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

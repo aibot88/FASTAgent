@@ -83,6 +83,9 @@ type Comparison = {
   neon_response: string;
   fast_response: string;
   fast_diffs?: string;
+  compare_mode?: string;
+  neon_tool_calls_count?: number;
+  neon_tool_calls?: Array<{ tool: string; status: string; duration_ms?: number; summary?: string }>;
   used_pre_edit_snapshot?: boolean;
   files_compared?: string[];
 };
@@ -96,6 +99,8 @@ type CompareJob = {
   elapsed_ms?: number;
   chars_received?: number;
   step_count?: number;
+  tool_calls_count?: number;
+  last_tool?: string;
   error?: string;
   detail?: string;
   comparison?: Comparison | null;
@@ -611,6 +616,22 @@ function renderTraceReasoning(t: TraceDoc): string {
   `;
 }
 
+function compareModeBadge(mode?: string, usedPreEdit?: boolean): string {
+  if (mode === "agent_readonly") {
+    return `<span class="badge info">🔍 自由只读探索对比</span>`;
+  }
+  if (mode === "agent_pre_edit") {
+    return `<span class="badge info">📝 改前快照 + 自由探索</span>`;
+  }
+  if (mode === "inline_files") {
+    return `<span class="badge info">📄 静态文件内联</span>`;
+  }
+  if (usedPreEdit) {
+    return `<span class="badge info">改前快照公平对比</span>`;
+  }
+  return "";
+}
+
 function renderComparisonCard(c: Comparison): string {
   const sp =
     c.speedup_ratio !== null && c.speedup_ratio !== undefined
@@ -623,11 +644,12 @@ function renderComparisonCard(c: Comparison): string {
   const fd = c.fast_usage?.decision || {};
   const fastThink = (fw.reasoning_tokens || 0) + (fd.reasoning_tokens || 0);
   const neonThink = nu.thinking_tokens || 0;
+  const neonTools = c.neon_tool_calls || [];
   return `
     <div class="cmp-box">
       <div class="cmp-head">
         <span><b>${esc(c.baseline_model)}</b> · ${esc(c.status)}</span>
-        ${c.used_pre_edit_snapshot ? `<span class="badge info">改前快照公平对比</span>` : ""}
+        ${compareModeBadge(c.compare_mode, c.used_pre_edit_snapshot)}
         ${sp}
         <span class="mono muted">${esc(fmtTime(c.ts))}</span>
       </div>
@@ -640,7 +662,21 @@ function renderComparisonCard(c: Comparison): string {
         </div>
         <div class="cmp-col">
           <div class="cmp-col-h">Neon Baseline (${esc(fmtMs(c.neon_elapsed_ms))})</div>
-          <div class="muted mono">Think: ${neonThink} tok · Out: ${nu.output_tokens || 0} tok · Turns: ${c.neon_num_turns}</div>
+          <div class="muted mono">Think: ${neonThink} tok · Out: ${nu.output_tokens || 0} tok · Tools: ${c.neon_tool_calls_count ?? neonTools.length} · Turns: ${c.neon_num_turns}</div>
+          ${
+            neonTools.length
+              ? `<details class="step-det"><summary>查看 Neon 工具轨迹 (${neonTools.length} 次)</summary>${neonTools
+                  .map(
+                    (nt) =>
+                      `<div class="turn-row mono"><span class="badge tool">${esc(nt.tool)}</span><span class="badge ${
+                        nt.status === "ok" ? "ok" : "err"
+                      }">${esc(nt.status)}</span><span class="muted">${esc(fmtMs(nt.duration_ms))}</span><span>${esc(
+                        nt.summary || ""
+                      )}</span></div>`
+                  )
+                  .join("")}</details>`
+              : ""
+          }
           <pre class="code">${esc(c.neon_response || "(empty)")}</pre>
         </div>
       </div>
@@ -678,6 +714,12 @@ function renderTraceCompare(t: TraceDoc): string {
           ? `<div class="card mono">⏳ 官方 Neon (${esc(state.activeCompare.baseline_model)}) 运行中 · ${esc(
               fmtMs(state.activeCompare.elapsed_ms)
             )} · 阶段: ${esc(state.activeCompare.phase || "starting")}${
+              state.activeCompare.tool_calls_count
+                ? ` · 工具 ${state.activeCompare.tool_calls_count} 次${
+                    state.activeCompare.last_tool ? ` (${esc(state.activeCompare.last_tool)})` : ""
+                  }`
+                : ""
+            }${
               state.activeCompare.chars_received
                 ? ` · 已输出 ${state.activeCompare.chars_received} 字符`
                 : ""
