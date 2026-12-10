@@ -8,6 +8,8 @@ type RunEvent = {
   request_id: string;
   ts?: string;
   tool: string;
+  stage?: string;
+  task_preview?: string;
   route?: string;
   mode?: string;
   status: string;
@@ -42,17 +44,23 @@ type RunEvent = {
 
 type Kpis = {
   total_runs: number;
+  visible_runs?: number;
   by_tool: Record<string, number>;
   fast_solve_total: number;
   rule_skipped_count?: number;
+  decision_rejected_count?: number;
+  agent_error_count?: number;
   sweet_spot_hits: number;
   sweet_spot_rate: number | null;
+  write_runs_count?: number;
+  avg_turns?: number | null;
   local_required_count: number;
   p50_ms: number | null;
   p95_ms: number | null;
   avg_reasoning_tokens: number | null;
   avg_tok_per_s: number | null;
   feedback_counts: Record<string, number>;
+  win_rate?: number | null;
   comparisons_count: number;
 };
 
@@ -74,6 +82,8 @@ type Comparison = {
   };
   neon_response: string;
   fast_response: string;
+  fast_diffs?: string;
+  used_pre_edit_snapshot?: boolean;
   files_compared?: string[];
 };
 
@@ -101,6 +111,19 @@ type TraceDoc = {
   allow_write?: boolean;
   rule_reason?: string;
   turn_reasoning?: Array<{ turn: number; reasoning: string }>;
+  turns_detail?: Array<{
+    turn: number;
+    llm_ms: number;
+    ttfb_ms?: number | null;
+    first_content_ms?: number | null;
+    tok_per_s?: number;
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    reasoning_tokens?: number;
+    finish_reason?: string | null;
+    tool_io_ms?: number;
+    tool_names?: string[];
+  }>;
   agent_steps?: Array<{
     turn: number;
     tool: string;
@@ -108,9 +131,11 @@ type TraceDoc = {
     status: string;
     elapsed_ms?: number;
     summary?: string;
+    output_preview?: string;
     diff?: string;
   }>;
-  files_modified?: Array<{ path: string; rel_path: string; action: string; diff?: string }>;
+  files_modified?: Array<{ path: string; rel_path: string; action: string; created?: boolean; diff?: string }>;
+  files_before?: Record<string, { existed?: boolean; rel_path?: string; content?: string; truncated?: boolean }>;
   root?: string;
   glob?: string;
   patterns?: string[];
@@ -129,8 +154,7 @@ const state = {
   activeTab: "result" as "result" | "reasoning" | "compare",
   autoRefresh: true,
   llmOnly: true,
-  toolFilter: "",
-  statusFilter: "",
+  stageFilter: "",
   baselineModel: "gemini-4-neon-xhigh",
   comparing: false,
   compareError: "",
@@ -180,22 +204,59 @@ function extractPayload(res: any): any {
 
 function fbIcon(label?: string): string {
   if (label === "win") return "👍 胜出";
+  if (label === "rule_wrong") return "👎 规则误判";
   if (label === "route_wrong") return "👎 路由误判";
+  if (label === "edit_error") return "👎 编辑有误";
+  if (label === "redundant_turns") return "👎 轮次冗余";
   if (label === "missing_context") return "👎 缺文件";
   if (label === "quality_gap") return "👎 质量差距";
   return "";
 }
 
+function renderDiff(diffText: string): string {
+  const lines = String(diffText || "").split("\n");
+  return `<pre class="diff-pre">${lines
+    .map((line) => {
+      if (line.startsWith("+++") || line.startsWith("---")) {
+        return `<span class="diff-hdr">${esc(line)}</span>`;
+      }
+      if (line.startsWith("@@")) {
+        return `<span class="diff-hunk">${esc(line)}</span>`;
+      }
+      if (line.startsWith("+")) {
+        return `<span class="diff-add">${esc(line)}</span>`;
+      }
+      if (line.startsWith("-")) {
+        return `<span class="diff-del">${esc(line)}</span>`;
+      }
+      return `${esc(line)}\n`;
+    })
+    .join("")}</pre>`;
+}
+
 function renderWaterfall(ev: RunEvent): string {
+  if (ev.stage === "rule_skip" || ev.decision === "rule_skip") {
+    return `<div class="wf" title="Layer 0 Rule Skip 0ms"><span class="wf-rule" style="width:100%"></span></div>`;
+  }
   const total = Math.max(1, ev.total_ms || 1);
   const io = Math.max(0, ev.local_io_ms || 0);
   const dec = Math.max(0, ev.decision_ms || 0);
   const wTotal = Math.max(0, ev.worker_ms || 0);
+  const pIo = Math.round((io / total) * 100);
+  const pDec = Math.round((dec / total) * 100);
+  if ((ev.turns || 0) > 1) {
+    const pWork = Math.max(0, 100 - pIo - pDec);
+    return `
+      <div class="wf" title="IO ${io}ms | Dec ${dec}ms | Worker (${ev.turns} turns) ${wTotal}ms">
+        ${pIo > 0 ? `<span class="wf-io" style="width:${pIo}%"></span>` : ""}
+        ${pDec > 0 ? `<span class="wf-dec" style="width:${pDec}%"></span>` : ""}
+        ${pWork > 0 ? `<span class="wf-out" style="width:${pWork}%"></span>` : ""}
+      </div>
+    `;
+  }
   const fc = ev.worker_first_content_ms;
   const wThink = fc && fc > 0 ? Math.min(wTotal, fc) : Math.round(wTotal * 0.7);
   const wOut = Math.max(0, wTotal - wThink);
-  const pIo = Math.round((io / total) * 100);
-  const pDec = Math.round((dec / total) * 100);
   const pThink = Math.round((wThink / total) * 100);
   const pOut = Math.max(0, 100 - pIo - pDec - pThink);
   return `
@@ -216,35 +277,43 @@ function renderKpis(): string {
   const p95 = fmtMs(k.p95_ms);
   const rt = k.avg_reasoning_tokens !== null ? String(k.avg_reasoning_tokens) : "—";
   const tps = k.avg_tok_per_s !== null ? `${k.avg_tok_per_s}` : "—";
+  const avgTurns = k.avg_turns !== null && k.avg_turns !== undefined ? `${k.avg_turns}` : "—";
+  const winRate = k.win_rate !== null && k.win_rate !== undefined ? `${k.win_rate}%` : "—";
+  const fbWin = k.feedback_counts?.win || 0;
+  const fbTotal = Object.values(k.feedback_counts || {}).reduce((a, b) => a + b, 0);
+  const fbBad = Math.max(0, fbTotal - fbWin);
   return `
     <div class="kpis">
-      <div class="kpi"><div class="kpi-l">Total Runs</div><div class="kpi-v">${k.total_runs}</div></div>
-      <div class="kpi"><div class="kpi-l">Sweet-Spot Hit</div><div class="kpi-v">${rate} <span class="muted">(${k.sweet_spot_hits}/${k.fast_solve_total})</span></div></div>
-      <div class="kpi"><div class="kpi-l">P50 / P95</div><div class="kpi-v">${p50} / ${p95}</div></div>
-      <div class="kpi"><div class="kpi-l">Avg Think Tok</div><div class="kpi-v">${rt}</div></div>
-      <div class="kpi"><div class="kpi-l">Avg tok/s</div><div class="kpi-v">${tps}</div></div>
-      <div class="kpi"><div class="kpi-l">A/B Compares</div><div class="kpi-v">${k.comparisons_count}</div></div>
+      <div class="kpi"><div class="kpi-l">三层漏斗 (L0/L1/L2)</div><div class="kpi-v">L0 ${k.rule_skipped_count ?? 0} · L1 ${k.decision_rejected_count ?? 0} · L2 ${k.sweet_spot_hits} <span class="muted">(${rate})</span></div></div>
+      <div class="kpi"><div class="kpi-l">LLM P50 / P95</div><div class="kpi-v">${p50} / ${p95}</div></div>
+      <div class="kpi"><div class="kpi-l">Avg Turns · 写盘</div><div class="kpi-v">${avgTurns} 轮 · ${k.write_runs_count ?? 0} 改</div></div>
+      <div class="kpi"><div class="kpi-l">Speed · Think</div><div class="kpi-v">${tps} tok/s <span class="muted">· ${rt}rt</span></div></div>
+      <div class="kpi"><div class="kpi-l">质量胜率</div><div class="kpi-v">${winRate} <span class="muted">(👍${fbWin}/👎${fbBad})</span></div></div>
+      <div class="kpi"><div class="kpi-l">A/B 对比</div><div class="kpi-v">${k.comparisons_count}</div></div>
     </div>
   `;
 }
 
 function renderRunList(): string {
   if (!state.runs.length) {
-    return `<div class="empty">暂无运行记录。在对话中调用 FASTAgent 工具后这里会自动刷新。</div>`;
+    return `<div class="empty">当前筛选下暂无记录。调用 fast_solve 后这里会自动刷新。</div>`;
   }
   return state.runs
     .map((ev) => {
       const sel = ev.request_id === state.selectedId ? "run-row selected" : "run-row";
+      const stg = ev.stage || "";
       const routeTag =
-        ev.decision === "rule_skip"
-          ? "规则跳过 0ms"
-          : ev.route === "deepseek"
-            ? `DeepSeek ${ev.worker_effort || "max"}${ev.turns ? ` · ${ev.turns}轮` : ""}${
-                ev.files_modified_count ? ` · 改${ev.files_modified_count}文件` : ""
-              }`
-            : ev.route === "local"
-              ? `本地 IO (${ev.mode || "raw"})`
-              : `交还 Neon`;
+        stg === "rule_skip" || ev.decision === "rule_skip"
+          ? "🛡 L0 规则跳过"
+          : stg === "decision_reject"
+            ? "↩ L1 交还 Neon"
+            : ev.route === "deepseek"
+              ? `⚡ L2 DeepSeek ${ev.worker_effort || "max"}${ev.turns ? ` · ${ev.turns}轮` : ""}${
+                  ev.files_modified_count ? ` · 改${ev.files_modified_count}文件` : ""
+                }`
+              : ev.route === "local"
+                ? `📁 本地 IO (${ev.mode || "raw"})`
+                : `⚠ ${ev.error || "交还 Neon"}`;
       const stCls =
         ev.status === "ok" || ev.status === "partial"
           ? "badge ok"
@@ -266,6 +335,7 @@ function renderRunList(): string {
             <span class="mono">${esc(fmtMs(ev.total_ms))}</span>
             ${ev.reasoning_tokens ? `<span class="mono muted">${ev.reasoning_tokens}rt</span>` : ""}
           </div>
+          ${ev.task_preview ? `<div class="task-line">${esc(ev.task_preview)}</div>` : ""}
           ${renderWaterfall(ev)}
         </div>
       `;
@@ -291,7 +361,9 @@ function renderTraceResult(t: TraceDoc): string {
   const repoFiles = t.repo_files || [];
   const modified = t.files_modified || [];
   const steps = t.agent_steps || [];
-  const toolName = t.event?.tool || "";
+  const turnsDetail = t.turns_detail || [];
+  const ev = t.event;
+  const toolName = ev?.tool || "";
   const filesLabel =
     toolName === "batch_grep"
       ? "Matched Files"
@@ -338,15 +410,47 @@ function renderTraceResult(t: TraceDoc): string {
         : ""
     }
     ${
+      t.rule_reason && ev?.decision === "rule_skip"
+        ? `<div class="sec"><div class="sec-t">Layer 0 Rule Skip</div><div class="card mono">${esc(t.rule_reason)}</div></div>`
+        : ""
+    }
+    ${
+      turnsDetail.length || (ev?.decision_ms || 0) > 0
+        ? `<div class="sec"><div class="sec-t">Per-Turn Timeline</div><div class="card">
+            ${
+              (ev?.decision_ms || 0) > 0
+                ? `<div class="turn-row mono"><b>L1 Decision (${esc(ev?.decision_effort || "low")})</b><span>${esc(
+                    fmtMs(ev?.decision_ms)
+                  )}</span><span class="muted">ttfb ${esc(fmtMs(ev?.decision_ttfb_ms))} · ${esc(
+                    ev?.decision || "—"
+                  )} (${ev?.confidence ?? "—"})</span></div>`
+                : ""
+            }
+            ${turnsDetail
+              .map(
+                (td) =>
+                  `<div class="turn-row mono"><b>T${td.turn}</b><span>LLM ${esc(fmtMs(td.llm_ms))}</span><span class="muted">ttfb ${esc(
+                    fmtMs(td.ttfb_ms)
+                  )} · ${td.tok_per_s || 0} tok/s · ${td.reasoning_tokens || 0}rt${
+                    td.tool_names?.length
+                      ? ` · tools: ${esc(td.tool_names.join(", "))} (${esc(fmtMs(td.tool_io_ms))})`
+                      : " · final"
+                  }</span></div>`
+              )
+              .join("")}
+          </div></div>`
+        : ""
+    }
+    ${
       modified.length
-        ? `<div class="sec"><div class="sec-t">Modified Files & Diffs (${modified.length})</div>${modified
+        ? `<div class="sec"><div class="sec-t">Modified Files & Net Diffs (${modified.length})</div>${modified
             .map(
               (fm) =>
                 `<div class="card"><div class="mono" style="margin-bottom:4px"><button class="chip link-btn" data-open-file="${esc(
                   fm.path
                 )}">${esc(fm.rel_path || fm.path)}</button> <span class="badge ok">${esc(
-                  fm.action
-                )}</span></div><pre class="code">${esc(fm.diff || "(no diff)")}</pre></div>`
+                  fm.created ? "created" : fm.action
+                )}</span></div>${fm.diff ? renderDiff(fm.diff) : `<div class="muted">(no diff)</div>`}</div>`
             )
             .join("")}</div>`
         : ""
@@ -364,7 +468,13 @@ function renderTraceResult(t: TraceDoc): string {
                   st.summary || ""
                 )}</span></div><div class="mono muted" style="margin-top:3px">${esc(
                   JSON.stringify(st.args || {})
-                )}</div></div>`
+                )}</div>${
+                  st.output_preview || st.diff
+                    ? `<details class="step-det"><summary>查看工具输出${st.diff ? " / 单步 Diff" : ""}</summary>${
+                        st.diff ? renderDiff(st.diff) : `<pre class="code">${esc(st.output_preview || "")}</pre>`
+                      }</details>`
+                    : ""
+                }</div>`
             )
             .join("")}</div>`
         : ""
@@ -495,6 +605,7 @@ function renderComparisonCard(c: Comparison): string {
     <div class="cmp-box">
       <div class="cmp-head">
         <span><b>${esc(c.baseline_model)}</b> · ${esc(c.status)}</span>
+        ${c.used_pre_edit_snapshot ? `<span class="badge info">改前快照公平对比</span>` : ""}
         ${sp}
         <span class="mono muted">${esc(fmtTime(c.ts))}</span>
       </div>
@@ -502,6 +613,7 @@ function renderComparisonCard(c: Comparison): string {
         <div class="cmp-col">
           <div class="cmp-col-h">FASTAgent (${esc(fmtMs(c.fast_elapsed_ms))})</div>
           <div class="muted mono">Think: ${fastThink} tok · Out: ${fw.completion_tokens || 0} tok</div>
+          ${c.fast_diffs ? renderDiff(c.fast_diffs) : ""}
           <pre class="code">${esc(c.fast_response || "(empty)")}</pre>
         </div>
         <div class="cmp-col">
@@ -558,14 +670,29 @@ function renderInspector(): string {
   const ev = t.event || ({} as RunEvent);
   const currentFb = t.feedback?.label || "";
   const isLocalOnly = ev.route === "local";
-  const tab = isLocalOnly ? "result" : state.activeTab;
+  const isRuleSkip = ev.stage === "rule_skip" || ev.decision === "rule_skip";
+  const hideLlmTabs = isLocalOnly || isRuleSkip;
+  const tab = hideLlmTabs ? "result" : state.activeTab;
+  const fbButtons = isRuleSkip
+    ? `
+        <button class="btn small ${currentFb === "win" ? "active-ok" : ""}" data-fb="win">👍 拦截正确</button>
+        <button class="btn small ${currentFb === "rule_wrong" ? "active-err" : ""}" data-fb="rule_wrong">👎 规则误判</button>
+      `
+    : `
+        <button class="btn small ${currentFb === "win" ? "active-ok" : ""}" data-fb="win">👍 胜出</button>
+        <button class="btn small ${currentFb === "route_wrong" ? "active-err" : ""}" data-fb="route_wrong">👎 路由误判</button>
+        <button class="btn small ${currentFb === "edit_error" ? "active-err" : ""}" data-fb="edit_error">👎 编辑有误</button>
+        <button class="btn small ${currentFb === "redundant_turns" ? "active-err" : ""}" data-fb="redundant_turns">👎 轮次冗余</button>
+        <button class="btn small ${currentFb === "missing_context" ? "active-err" : ""}" data-fb="missing_context">👎 缺文件</button>
+        <button class="btn small ${currentFb === "quality_gap" ? "active-err" : ""}" data-fb="quality_gap">👎 质量差距</button>
+      `;
   return `
     <div class="inspector">
       <div class="insp-head">
         <div>
           <span class="mono"><b>#${esc(t.request_id)}</b></span>
           <span class="badge tool">${esc(ev.tool)}</span>
-          <span class="mono muted">${esc(ev.model || "local")} · total ${esc(fmtMs(ev.total_ms))}</span>
+          <span class="mono muted">${esc(ev.model || (isRuleSkip ? "rule_skip" : "local"))} · total ${esc(fmtMs(ev.total_ms))}</span>
           ${ev.turns ? `<span class="mono muted">${ev.turns} turns</span>` : ""}
           ${ev.worker_ttfb_ms ? `<span class="mono muted">ttfb ${esc(fmtMs(ev.worker_ttfb_ms))}</span>` : ""}
           ${ev.tok_per_s ? `<span class="mono muted">${ev.tok_per_s} tok/s</span>` : ""}
@@ -576,10 +703,7 @@ function renderInspector(): string {
         isLocalOnly
           ? ""
           : `<div class="fb-bar">
-              <button class="btn small ${currentFb === "win" ? "active-ok" : ""}" data-fb="win">👍 胜出</button>
-              <button class="btn small ${currentFb === "route_wrong" ? "active-err" : ""}" data-fb="route_wrong">👎 路由误判</button>
-              <button class="btn small ${currentFb === "missing_context" ? "active-err" : ""}" data-fb="missing_context">👎 缺文件</button>
-              <button class="btn small ${currentFb === "quality_gap" ? "active-err" : ""}" data-fb="quality_gap">👎 质量差距</button>
+              ${fbButtons}
               <input id="fb-note" type="text" placeholder="归因备注（可选）" value="${esc(t.feedback?.note || "")}" />
               ${state.feedbackStatus ? `<span class="muted">${esc(state.feedbackStatus)}</span>` : ""}
             </div>`
@@ -587,7 +711,7 @@ function renderInspector(): string {
       <div class="tabs">
         <button class="tab ${tab === "result" ? "active" : ""}" data-tab="result">结果与引用</button>
         ${
-          isLocalOnly
+          hideLlmTabs
             ? ""
             : `<button class="tab ${tab === "reasoning" ? "active" : ""}" data-tab="reasoning">思考链</button>
                <button class="tab ${tab === "compare" ? "active" : ""}" data-tab="compare">Neon A/B 对比 (${(t.comparisons || []).length})</button>`
@@ -618,17 +742,13 @@ function render(): void {
         </div>
         <div class="controls">
           <button id="btn-llm-only" class="btn small ${state.llmOnly ? "primary" : ""}">${state.llmOnly ? "仅看 DeepSeek Agent" : "全部（含本地IO）"}</button>
-          <select id="filter-tool">
-            <option value="" ${state.toolFilter === "" ? "selected" : ""}>All Tools</option>
-            <option value="fast_solve" ${state.toolFilter === "fast_solve" ? "selected" : ""}>fast_solve</option>
-            <option value="batch_read" ${state.toolFilter === "batch_read" ? "selected" : ""}>batch_read</option>
-            <option value="batch_grep" ${state.toolFilter === "batch_grep" ? "selected" : ""}>batch_grep</option>
-            <option value="repo_map" ${state.toolFilter === "repo_map" ? "selected" : ""}>repo_map</option>
-          </select>
-          <select id="filter-status">
-            <option value="" ${state.statusFilter === "" ? "selected" : ""}>All Status</option>
-            <option value="ok" ${state.statusFilter === "ok" ? "selected" : ""}>ok</option>
-            <option value="local_required" ${state.statusFilter === "local_required" ? "selected" : ""}>local_required</option>
+          <select id="filter-stage">
+            <option value="" ${state.stageFilter === "" ? "selected" : ""}>全部阶段</option>
+            <option value="agent_ok" ${state.stageFilter === "agent_ok" ? "selected" : ""}>L2 DeepSeek 成功</option>
+            <option value="write_runs" ${state.stageFilter === "write_runs" ? "selected" : ""}>L2 写文件任务</option>
+            <option value="decision_reject" ${state.stageFilter === "decision_reject" ? "selected" : ""}>L1 交还 Neon</option>
+            <option value="rule_skip" ${state.stageFilter === "rule_skip" ? "selected" : ""}>L0 规则跳过</option>
+            <option value="agent_err" ${state.stageFilter === "agent_err" ? "selected" : ""}>L2 报错/超时</option>
           </select>
           <button id="btn-auto" class="btn small">${state.autoRefresh ? "自动刷新: ON" : "自动刷新: OFF"}</button>
           <button id="btn-refresh" class="btn small">刷新</button>
@@ -651,9 +771,8 @@ async function fetchRuns(): Promise<void> {
       name: "app_list_runs",
       arguments: {
         limit: 50,
-        tool_filter: state.toolFilter,
-        status_filter: state.statusFilter,
         llm_only: state.llmOnly,
+        stage_filter: state.stageFilter,
       },
     });
     const data = extractPayload(res);
@@ -748,7 +867,10 @@ async function sendRedoMessage(): Promise<void> {
   if (!state.trace) return;
   const taskText = state.trace.task || state.trace.query || "";
   const files = (state.trace.files_resolved || []).join(", ");
-  const msg = `刚才 FASTAgent (#${state.trace.request_id}) 的处理结果不够理想。请不要调用 FASTAgent，由你（Gemini Neon）直接独立重做以下任务以便对比效果：\n任务：${taskText}${files ? `\n相关文件：${files}` : ""}`;
+  const cwdLine = state.trace.cwd ? `\n工作区：${state.trace.cwd}` : "";
+  const modified = (state.trace.files_modified || []).map((m) => m.rel_path || m.path).join(", ");
+  const modLine = modified ? `\n注意：FASTAgent 已修改磁盘文件：${modified}（请审阅现状或对比其 Diff）。` : "";
+  const msg = `刚才 FASTAgent (#${state.trace.request_id}) 的处理结果不够理想。请不要调用 FASTAgent，由你（Gemini Neon）直接独立重做以下任务以便对比效果：\n任务：${taskText}${cwdLine}${files ? `\n相关文件：${files}` : ""}${modLine}`;
   try {
     await app.sendMessage({
       role: "user",
@@ -786,12 +908,8 @@ function bindEvents(): void {
     state.autoRefresh = !state.autoRefresh;
     render();
   });
-  document.getElementById("filter-tool")?.addEventListener("change", (e) => {
-    state.toolFilter = (e.target as HTMLSelectElement).value;
-    void fetchRuns();
-  });
-  document.getElementById("filter-status")?.addEventListener("change", (e) => {
-    state.statusFilter = (e.target as HTMLSelectElement).value;
+  document.getElementById("filter-stage")?.addEventListener("change", (e) => {
+    state.stageFilter = (e.target as HTMLSelectElement).value;
     void fetchRuns();
   });
   document.querySelectorAll<HTMLElement>(".run-row").forEach((el) => {

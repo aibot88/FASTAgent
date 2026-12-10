@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 import anyio
-from fastagent.reader import read_one
+from fastagent.reader import parse_file_spec, read_one
 from fastagent.telemetry import get_trace, save_comparison
 
 ALLOWED_BASELINE_MODELS = {
@@ -50,27 +50,85 @@ async def run_neon_compare(
 
     max_file_bytes = int(config.get("max_file_bytes", 524288))
     max_batch_bytes = int(config.get("max_batch_bytes", 2097152))
+    files_before = trace.get("files_before") or {}
     file_specs = list(trace.get("file_specs") or [])[:50]
     if not file_specs:
-        file_specs = list(trace.get("files_resolved") or [])[:20]
+        seen_paths: set[str] = set()
+        merged_paths: list[str] = []
+        for p in list(trace.get("files_resolved") or []) + list(files_before.keys()):
+            ps = str(p)
+            if ps and ps not in seen_paths:
+                seen_paths.add(ps)
+                merged_paths.append(ps)
+        file_specs = merged_paths[:20]
 
     ok_items: list[dict] = []
-    if file_specs:
+    used_pre_edit_snapshot = False
+    newly_created_files: list[str] = []
+    running = 0
+    disk_specs: list[str | dict] = []
+    for spec in file_specs:
+        raw_p, start_line, end_line = parse_file_spec(spec)
+        try:
+            resolved_key = str(Path(raw_p).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            resolved_key = raw_p
+        if resolved_key in files_before and isinstance(files_before[resolved_key], dict):
+            used_pre_edit_snapshot = True
+            snap = files_before[resolved_key]
+            if snap.get("existed", True):
+                raw_text = str(snap.get("content") or "")
+                all_lines = raw_text.splitlines()
+                total_lines = len(all_lines)
+                if start_line is not None or end_line is not None:
+                    s = max(1, start_line or 1)
+                    e = min(total_lines, end_line or total_lines)
+                    selected = [] if s > total_lines else [(i, all_lines[i - 1]) for i in range(s, e + 1)]
+                else:
+                    selected = [(i, line) for i, line in enumerate(all_lines, 1)]
+                formatted = "\n".join(f"L{n}: {line}" for n, line in selected)
+                b_len = len(formatted.encode("utf-8"))
+                if running + b_len <= max_batch_bytes or not ok_items:
+                    ok_items.append(
+                        {
+                            "path": resolved_key,
+                            "status": "ok",
+                            "total_lines": total_lines,
+                            "returned_lines": len(selected),
+                            "bytes": b_len,
+                            "truncated": bool(snap.get("truncated")),
+                            "content": formatted,
+                        }
+                    )
+                    running += b_len
+            else:
+                newly_created_files.append(str(snap.get("rel_path") or resolved_key))
+        else:
+            disk_specs.append(spec)
+
+    if disk_specs:
         read_results = await asyncio.gather(
-            *(anyio.to_thread.run_sync(read_one, spec, max_file_bytes) for spec in file_specs)
+            *(anyio.to_thread.run_sync(read_one, spec, max_file_bytes) for spec in disk_specs)
         )
-        running = 0
         for r in read_results:
             if r.get("status") == "ok" and (running + r["bytes"] <= max_batch_bytes or not ok_items):
                 ok_items.append(r)
                 running += r["bytes"]
 
-    prompt_parts = [
-        "Complete the task accurately using ONLY the provided numbered files and context. "
+    instruction = (
+        "Complete the task accurately using ONLY the provided pre-edit numbered files and context. "
+        "Do NOT call any tools (including FASTAgent) and do NOT modify files on disk. "
+        "If code changes are needed, output the exact unified diff or replacement code and cite path:L<start>-L<end> spans."
+        if used_pre_edit_snapshot
+        else "Complete the task accurately using ONLY the provided numbered files and context. "
         "Do NOT call any tools (including FASTAgent) and do NOT modify files. "
-        "Cite exact path:L<start>-L<end> spans where applicable.",
-        f"Task:\n{task_text}",
-    ]
+        "Cite exact path:L<start>-L<end> spans where applicable."
+    )
+    prompt_parts = [instruction, f"Task:\n{task_text}"]
+    if newly_created_files:
+        prompt_parts.append(
+            "Files created during the compared run (did not exist initially): " + ", ".join(newly_created_files)
+        )
     cwd_text = str(trace.get("cwd") or "").strip()
     if cwd_text:
         prompt_parts.append(f"Workspace:\n{cwd_text}")
@@ -163,6 +221,10 @@ async def run_neon_compare(
         },
         "neon_response": str(result_obj.get("response") or "")[:40000],
         "fast_response": str(trace.get("answer") or ""),
+        "fast_diffs": "\n\n".join(
+            str(m.get("diff") or "") for m in (trace.get("files_modified") or []) if isinstance(m, dict) and m.get("diff")
+        )[:20000],
+        "used_pre_edit_snapshot": used_pre_edit_snapshot,
         "files_compared": [item["path"] for item in ok_items],
     }
     return save_comparison(config, comp)

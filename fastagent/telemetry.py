@@ -10,7 +10,29 @@ from fastagent.config import ROOT
 
 _LOCK = threading.Lock()
 _REQ_ID_RE = re.compile(r"^[a-f0-9]{6,32}$")
-ALLOWED_FEEDBACK_LABELS = {"win", "route_wrong", "missing_context", "quality_gap"}
+ALLOWED_FEEDBACK_LABELS = {
+    "win",
+    "rule_wrong",
+    "route_wrong",
+    "missing_context",
+    "quality_gap",
+    "edit_error",
+    "redundant_turns",
+}
+
+
+def _derive_stage(ev: dict) -> str:
+    if ev.get("stage"):
+        return str(ev["stage"])
+    if ev.get("tool") != "fast_solve":
+        return "local_io" if ev.get("route") == "local" else "reduced"
+    if ev.get("decision") == "rule_skip":
+        return "rule_skip"
+    if ev.get("route") == "deepseek" and ev.get("status") in {"ok", "partial"}:
+        return "agent_ok"
+    if ev.get("status") == "local_required" and (not ev.get("error") or ev.get("error") == "low_confidence"):
+        return "decision_reject"
+    return "agent_err"
 
 
 def new_request_id() -> str:
@@ -130,6 +152,7 @@ def list_runs(
     tool_filter: str = "",
     status_filter: str = "",
     llm_only: bool = False,
+    stage_filter: str = "",
 ) -> dict:
     base = _logs_dir(config)
     events = _read_jsonl(base / "events.jsonl")
@@ -142,30 +165,51 @@ def list_runs(
     comp_map = _read_comparisons_map(base)
 
     all_events = list(reversed(events))
+    scoped_events = [
+        ev
+        for ev in all_events
+        if not llm_only or ev.get("tool") == "fast_solve" or ev.get("route") == "deepseek"
+    ]
+    scoped_rids = {str(ev.get("request_id", "")) for ev in scoped_events}
+
     by_tool: dict[str, int] = {}
     fs_total = 0
     fs_sweet = 0
     fs_rule_skipped = 0
+    fs_dec_rejected = 0
+    fs_agent_err = 0
+    write_runs = 0
     local_req = 0
     latencies: list[int] = []
     reason_tokens: list[int] = []
     speeds: list[float] = []
+    turn_vals: list[int] = []
     fb_counts: dict[str, int] = {}
 
-    for ev in all_events:
+    for ev in scoped_events:
         tool = str(ev.get("tool", "unknown"))
         by_tool[tool] = by_tool.get(tool, 0) + 1
         st = str(ev.get("status", ""))
+        stage = _derive_stage(ev)
         if st == "local_required":
             local_req += 1
         if tool == "fast_solve":
             fs_total += 1
-            if ev.get("decision") == "rule_skip":
+            if stage == "rule_skip":
                 fs_rule_skipped += 1
-            if ev.get("route") == "deepseek" and st in {"ok", "partial"}:
+            elif stage == "decision_reject":
+                fs_dec_rejected += 1
+            elif stage == "agent_ok":
                 fs_sweet += 1
+            elif stage == "agent_err":
+                fs_agent_err += 1
+        if (ev.get("files_modified_count") or 0) > 0:
+            write_runs += 1
+        turns = ev.get("turns")
+        if isinstance(turns, int) and turns > 0:
+            turn_vals.append(turns)
         ms = ev.get("total_ms")
-        if isinstance(ms, int) and ms >= 0:
+        if isinstance(ms, int) and ms >= 0 and (not llm_only or stage != "rule_skip"):
             latencies.append(ms)
         rt = ev.get("reasoning_tokens")
         if isinstance(rt, int) and rt > 0:
@@ -174,7 +218,9 @@ def list_runs(
         if isinstance(tps, (int, float)) and tps > 0:
             speeds.append(float(tps))
 
-    for fb in latest_fb.values():
+    for rid, fb in latest_fb.items():
+        if rid not in scoped_rids:
+            continue
         lbl = str(fb.get("label", ""))
         if lbl:
             fb_counts[lbl] = fb_counts.get(lbl, 0) + 1
@@ -182,16 +228,23 @@ def list_runs(
     filtered: list[dict] = []
     tf = tool_filter.strip()
     sf = status_filter.strip()
+    stf = stage_filter.strip()
     cap = max(1, min(int(limit), 200))
-    for ev in all_events:
-        if llm_only and ev.get("tool") != "fast_solve" and ev.get("route") != "deepseek":
-            continue
+    for ev in scoped_events:
+        stage = _derive_stage(ev)
         if tf and ev.get("tool") != tf:
             continue
         if sf and ev.get("status") != sf:
             continue
+        if stf == "write_runs":
+            if (ev.get("files_modified_count") or 0) <= 0:
+                continue
+        elif stf and stage != stf:
+            continue
         rid = str(ev.get("request_id", ""))
         enriched = dict(ev)
+        enriched["stage"] = stage
+        enriched["task_preview"] = str(ev.get("task_preview") or "")
         fb = latest_fb.get(rid)
         enriched["feedback_label"] = fb.get("label", "") if fb else ""
         enriched["feedback_note"] = fb.get("note", "") if fb else ""
@@ -201,20 +254,28 @@ def list_runs(
             break
 
     fs_decided = max(0, fs_total - fs_rule_skipped)
+    fb_total = sum(fb_counts.values())
+    win_count = fb_counts.get("win", 0)
     sorted_lat = sorted(latencies)
     kpis = {
         "total_runs": len(all_events),
+        "visible_runs": len(scoped_events),
         "by_tool": by_tool,
         "fast_solve_total": fs_total,
         "rule_skipped_count": fs_rule_skipped,
+        "decision_rejected_count": fs_dec_rejected,
+        "agent_error_count": fs_agent_err,
         "sweet_spot_hits": fs_sweet,
         "sweet_spot_rate": round((fs_sweet / fs_decided) * 100, 1) if fs_decided else (round((fs_sweet / fs_total) * 100, 1) if fs_total else None),
+        "write_runs_count": write_runs,
+        "avg_turns": round(sum(turn_vals) / len(turn_vals), 1) if turn_vals else None,
         "local_required_count": local_req,
         "p50_ms": _percentile(sorted_lat, 0.50),
         "p95_ms": _percentile(sorted_lat, 0.95),
         "avg_reasoning_tokens": round(sum(reason_tokens) / len(reason_tokens)) if reason_tokens else None,
         "avg_tok_per_s": round(sum(speeds) / len(speeds), 1) if speeds else None,
         "feedback_counts": fb_counts,
+        "win_rate": round((win_count / fb_total) * 100, 1) if fb_total else None,
         "comparisons_count": sum(len(v) for v in comp_map.values()),
     }
     return {"kpis": kpis, "runs": filtered}

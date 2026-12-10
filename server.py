@@ -49,6 +49,7 @@ def app_list_runs(
     tool_filter: str = "",
     status_filter: str = "",
     llm_only: bool = True,
+    stage_filter: str = "",
 ) -> dict[str, Any]:
     """Internal app-only tool to list FASTAgent runs and KPIs."""
     return list_runs(
@@ -57,6 +58,7 @@ def app_list_runs(
         tool_filter=tool_filter,
         status_filter=status_filter,
         llm_only=llm_only,
+        stage_filter=stage_filter,
     )
 
 

@@ -145,3 +145,7 @@ def write_file_scoped(
         "bytes": len(encoded),
         "diff": _make_diff(rel, before, content),
     }
+
+
+resolve_scoped_path = _resolve_scoped_path
+make_diff = _make_diff

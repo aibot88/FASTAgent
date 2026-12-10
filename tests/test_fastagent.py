@@ -623,6 +623,110 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         tr = get_trace(self.cfg, "bbbbbb01")
         self.assertEqual(len(tr["comparisons"]), 1)
 
+    async def test_v2_monitor_net_diff_pre_edit_compare_and_kpis(self):
+        target = self.root / "multi.py"
+        target.write_text("a = 1\nb = 2\n")
+        dec_resp = FakeResponse(
+            200,
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"route": "deepseek", "confidence": 0.95, "reason": "Scoped edit."})}}],
+                "usage": {"total_tokens": 20},
+            },
+        )
+        turn1 = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "e1", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "multi.py", "target": "a = 1", "replacement": "a = 10"})}},
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            },
+        )
+        turn2 = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "e2", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "multi.py", "target": "b = 2", "replacement": "b = 20"})}},
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 10, "total_tokens": 35},
+            },
+        )
+        turn3 = FakeResponse(
+            200,
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": "Updated multi.py:L1-L2."}}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+            },
+        )
+        fake_client = FakeAsyncClient([dec_resp, turn1, turn2, turn3])
+        with patch.dict(os.environ, {"FASTAGENT_API_KEY": "sk-test"}):
+            with patch("fastagent.solver.make_async_client", return_value=fake_client):
+                res = await fast_solve("Edit multi.py a and b values", self.cfg, cwd=str(self.root))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(target.read_text(), "a = 10\nb = 20\n")
+
+        tr = get_trace(self.cfg, res["request_id"])
+        self.assertEqual(tr["event"]["stage"], "agent_ok")
+        self.assertIn("Edit multi.py", tr["event"]["task_preview"])
+        self.assertEqual(len(tr["turns_detail"]), 3)
+        self.assertEqual(tr["turns_detail"][0]["tool_names"], ["edit_file"])
+        self.assertIn("output_preview", tr["agent_steps"][0])
+        net_diff = tr["files_modified"][0]["diff"]
+        self.assertIn("-a = 1", net_diff)
+        self.assertIn("+a = 10", net_diff)
+        self.assertIn("-b = 2", net_diff)
+        self.assertIn("+b = 20", net_diff)
+        resolved_key = str(target.resolve())
+        self.assertEqual(tr["files_before"][resolved_key]["content"], "a = 1\nb = 2\n")
+
+        captured_prompts = []
+
+        class FakeProc:
+            returncode = 0
+            pid = 99998
+            async def communicate(self):
+                return json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Neon diff", "duration_seconds": 8.0, "num_turns": 1, "usage": {}}}).encode(), b""
+
+        def fake_exec(*args, **kwargs):
+            captured_prompts.append(args[-1])
+            return FakeProc()
+
+        with patch("fastagent.compare._resolve_agy", return_value="/usr/bin/true"):
+            with patch("fastagent.compare.asyncio.create_subprocess_exec", side_effect=fake_exec):
+                cmp_res = await run_neon_compare(res["request_id"], self.cfg)
+        self.assertTrue(cmp_res["used_pre_edit_snapshot"])
+        self.assertIn("-a = 1", cmp_res["fast_diffs"])
+        self.assertIn("L1: a = 1", captured_prompts[0])
+        self.assertNotIn("a = 10", captured_prompts[0])
+
+        record_run(self.cfg, {"request_id": "cccccc01", "tool": "batch_grep", "route": "local", "status": "ok", "total_ms": 5}, {})
+        await fast_solve("今天天气怎么样", self.cfg)
+        self.assertEqual(save_feedback(self.cfg, res["request_id"], "edit_error", "bad")["status"], "ok")
+        listed_llm = list_runs(self.cfg, llm_only=True)
+        self.assertEqual(listed_llm["kpis"]["visible_runs"], 2)
+        self.assertEqual(listed_llm["kpis"]["rule_skipped_count"], 1)
+        self.assertEqual(listed_llm["kpis"]["write_runs_count"], 1)
+        self.assertEqual(listed_llm["kpis"]["avg_turns"], 3.0)
+        self.assertEqual(listed_llm["kpis"]["win_rate"], 0.0)
+        self.assertEqual(len(list_runs(self.cfg, llm_only=True, stage_filter="write_runs")["runs"]), 1)
+        self.assertEqual(len(list_runs(self.cfg, llm_only=True, stage_filter="rule_skip")["runs"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 import anyio
 from fastagent.config import is_sensitive_path
-from fastagent.editor import edit_file_scoped, write_file_scoped
+from fastagent.editor import edit_file_scoped, make_diff, resolve_scoped_path, write_file_scoped
 from fastagent.reader import batch_read as run_batch_read
 from fastagent.reader import parse_file_spec, read_one
 from fastagent.reducer import (
@@ -267,6 +267,47 @@ def _compact_args(args: dict) -> dict:
     return out
 
 
+def _derive_solve_stage(resp: dict) -> str:
+    if resp.get("decision") == "rule_skip":
+        return "rule_skip"
+    if resp.get("route") == "deepseek" and resp.get("status") in {"ok", "partial"}:
+        return "agent_ok"
+    if resp.get("status") == "local_required" and (not resp.get("error") or resp.get("error") == "low_confidence"):
+        return "decision_reject"
+    return "agent_err"
+
+
+def _tool_output_preview(name: str, out: dict, max_chars: int = 1200) -> str:
+    if not isinstance(out, dict):
+        text = str(out)
+    elif name == "batch_grep":
+        chunks = []
+        for m in out.get("matches") or []:
+            if isinstance(m, dict):
+                chunks.append(f"[{m.get('pattern', '')}] ({m.get('status', '')})\n{str(m.get('output') or '')[:500]}")
+        text = "\n\n".join(chunks) if chunks else json.dumps(out, ensure_ascii=False)
+    elif name == "batch_read":
+        chunks = []
+        for fobj in out.get("files") or []:
+            if isinstance(fobj, dict):
+                chunks.append(f"=== {fobj.get('path', '')} ({fobj.get('returned_lines', 0)} lines) ===\n{str(fobj.get('content') or '')[:350]}")
+        text = "\n\n".join(chunks) if chunks else json.dumps(out, ensure_ascii=False)
+    elif name == "repo_map":
+        lines = []
+        for rf in (out.get("files") or [])[:25]:
+            if isinstance(rf, dict):
+                syms = ", ".join(rf.get("symbols") or [])
+                lines.append(f"{rf.get('path', '')} ({rf.get('bytes', 0)} B)" + (f": {syms}" if syms else ""))
+        text = "\n".join(lines) if lines else json.dumps(out, ensure_ascii=False)
+    elif name in {"edit_file", "write_file"}:
+        text = str(out.get("diff") or "") or json.dumps(out, ensure_ascii=False)
+    else:
+        text = json.dumps(out, ensure_ascii=False)
+    if len(text) > max_chars:
+        return text[:max_chars] + "\n... [truncated]"
+    return text
+
+
 async def fast_solve(
     task: str,
     config: dict,
@@ -291,6 +332,8 @@ async def fast_solve(
         ev = {
             "request_id": request_id,
             "tool": "fast_solve",
+            "stage": _derive_solve_stage(resp),
+            "task_preview": " ".join(clean_task.split())[:100],
             "route": resp.get("route", "neon"),
             "status": resp.get("status", "local_required"),
             "model": resp.get("model", ""),
@@ -448,9 +491,11 @@ async def fast_solve(
 
     worker_usage: dict[str, int] = {}
     turn_reasoning: list[dict] = []
+    turns_detail: list[dict] = []
     agent_steps: list[dict] = []
     files_modified: list[dict] = []
     modified_map: dict[str, dict] = {}
+    files_before_full: dict[str, dict] = {}
     ttfb_vals: list[int] = []
     fc_vals: list[int] = []
     tps_vals: list[float] = []
@@ -576,6 +621,34 @@ async def fast_solve(
         ]
         tools_schema = _build_tool_schemas(workspace_root is not None, effective_allow_write)
 
+        def _snapshot_before_write(raw_path: str) -> None:
+            if workspace_root is None:
+                return
+            resolved, s_err = resolve_scoped_path(raw_path, workspace_root)
+            if s_err or resolved is None:
+                return
+            key = str(resolved)
+            if key in files_before_full:
+                return
+            rel = str(resolved.relative_to(workspace_root.resolve()))
+            if resolved.exists() and resolved.is_file():
+                try:
+                    raw_b = resolved.read_bytes()
+                except OSError:
+                    return
+                if len(raw_b) <= max_file_bytes and b"\x00" not in raw_b:
+                    files_before_full[key] = {
+                        "existed": True,
+                        "rel_path": rel,
+                        "content": raw_b.decode("utf-8", errors="replace"),
+                    }
+            elif not resolved.exists():
+                files_before_full[key] = {
+                    "existed": False,
+                    "rel_path": rel,
+                    "content": "",
+                }
+
         async def _execute_subtool(name: str, args: dict) -> tuple[dict, str, str]:
             nonlocal local_io_ms, running_bytes
             t_tool = time.monotonic()
@@ -653,9 +726,11 @@ async def fast_solve(
             if name == "edit_file":
                 if not effective_allow_write or workspace_root is None:
                     return {"status": "write_disabled"}, "error", "write_disabled"
+                target_path = str(args.get("path", ""))
+                await anyio.to_thread.run_sync(_snapshot_before_write, target_path)
                 res = await anyio.to_thread.run_sync(
                     edit_file_scoped,
-                    str(args.get("path", "")),
+                    target_path,
                     str(args.get("target", "")),
                     str(args.get("replacement", "")),
                     workspace_root,
@@ -677,9 +752,11 @@ async def fast_solve(
             if name == "write_file":
                 if not effective_allow_write or workspace_root is None:
                     return {"status": "write_disabled"}, "error", "write_disabled"
+                target_path = str(args.get("path", ""))
+                await anyio.to_thread.run_sync(_snapshot_before_write, target_path)
                 res = await anyio.to_thread.run_sync(
                     write_file_scoped,
-                    str(args.get("path", "")),
+                    target_path,
                     str(args.get("content", "")),
                     workspace_root,
                     bool(args.get("overwrite", True)),
@@ -727,6 +804,20 @@ async def fast_solve(
                 tps_vals.append(float(turn_meta["tok_per_s"]))
             if turn_meta.get("reasoning_text"):
                 turn_reasoning.append({"turn": turn_idx, "reasoning": turn_meta["reasoning_text"][:12000]})
+            turn_rec = {
+                "turn": turn_idx,
+                "llm_ms": int(turn_meta.get("elapsed_ms") or 0),
+                "ttfb_ms": turn_meta.get("ttfb_ms"),
+                "first_content_ms": turn_meta.get("first_content_ms"),
+                "tok_per_s": float(turn_meta.get("tok_per_s") or 0.0),
+                "prompt_tokens": turn_usage.get("prompt_tokens", 0),
+                "completion_tokens": turn_usage.get("completion_tokens", 0),
+                "reasoning_tokens": turn_usage.get("reasoning_tokens", 0),
+                "finish_reason": turn_meta.get("finish_reason"),
+                "tool_io_ms": 0,
+                "tool_names": [],
+            }
+            turns_detail.append(turn_rec)
 
             if turn_err is not None or assistant_msg is None:
                 work_err = turn_err or "empty_response"
@@ -758,6 +849,8 @@ async def fast_solve(
                     tool_out, step_status, step_summary = await _execute_subtool(fn_name, parsed_args)
 
                 step_ms = round((time.monotonic() - t_step) * 1000)
+                turn_rec["tool_io_ms"] += step_ms
+                turn_rec["tool_names"].append(fn_name)
                 step_entry: dict = {
                     "turn": turn_idx,
                     "tool": fn_name,
@@ -765,6 +858,7 @@ async def fast_solve(
                     "status": step_status,
                     "elapsed_ms": step_ms,
                     "summary": step_summary,
+                    "output_preview": _tool_output_preview(fn_name, tool_out),
                 }
                 if isinstance(tool_out, dict) and tool_out.get("diff"):
                     step_entry["diff"] = str(tool_out["diff"])
@@ -798,11 +892,49 @@ async def fast_solve(
                     _merge_usage(worker_usage, fin_usage)
                     turns_count += 1
                     worker_ms_total += int(fin_meta.get("elapsed_ms") or 0)
+                    turns_detail.append(
+                        {
+                            "turn": turn_idx + 1,
+                            "llm_ms": int(fin_meta.get("elapsed_ms") or 0),
+                            "ttfb_ms": fin_meta.get("ttfb_ms"),
+                            "first_content_ms": fin_meta.get("first_content_ms"),
+                            "tok_per_s": float(fin_meta.get("tok_per_s") or 0.0),
+                            "prompt_tokens": fin_usage.get("prompt_tokens", 0),
+                            "completion_tokens": fin_usage.get("completion_tokens", 0),
+                            "reasoning_tokens": fin_usage.get("reasoning_tokens", 0),
+                            "finish_reason": fin_meta.get("finish_reason"),
+                            "tool_io_ms": 0,
+                            "tool_names": [],
+                        }
+                    )
                     if fin_meta.get("reasoning_text"):
                         turn_reasoning.append({"turn": turn_idx + 1, "reasoning": fin_meta["reasoning_text"][:12000]})
                     if fin_err is None and fin_msg is not None:
                         final_answer = str(fin_msg.get("content") or "").strip()
                 partial_due_to_turns = True
+
+    files_before_trace: dict[str, dict] = {}
+    snap_budget = 200000
+    for p_str, meta_entry in modified_map.items():
+        before_info = files_before_full.get(p_str)
+        before_text = before_info["content"] if before_info else ""
+        existed_before = before_info["existed"] if before_info else True
+        try:
+            current_text = Path(p_str).read_text(encoding="utf-8", errors="replace") if Path(p_str).exists() else ""
+        except OSError:
+            current_text = ""
+        meta_entry["diff"] = make_diff(meta_entry["rel_path"], before_text, current_text, max_chars=8000)
+        meta_entry["created"] = not existed_before
+        if before_info and snap_budget > 0:
+            take_cap = min(60000, snap_budget)
+            clipped_before = before_text[:take_cap]
+            files_before_trace[p_str] = {
+                "existed": existed_before,
+                "rel_path": before_info["rel_path"],
+                "content": clipped_before,
+                "truncated": len(before_text) > take_cap,
+            }
+            snap_budget -= len(clipped_before)
 
     files_modified = list(modified_map.values())
     worker_timings = {
@@ -855,8 +987,10 @@ async def fast_solve(
                 "decision_reasoning": decision_meta.get("reasoning_text", ""),
                 "worker_reasoning": joined_worker_reasoning,
                 "turn_reasoning": turn_reasoning,
+                "turns_detail": turns_detail,
                 "agent_steps": agent_steps,
                 "files_modified": files_modified,
+                "files_before": files_before_trace,
             },
         )
 
@@ -909,8 +1043,10 @@ async def fast_solve(
             "decision_reasoning": decision_meta.get("reasoning_text", ""),
             "worker_reasoning": joined_worker_reasoning,
             "turn_reasoning": turn_reasoning,
+            "turns_detail": turns_detail,
             "agent_steps": agent_steps,
             "files_modified": files_modified,
+            "files_before": files_before_trace,
             "answer": clipped_answer,
             "citations": clean_citations,
             "caveats": caveats,
