@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 import os
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from fastagent.config import DEFAULT_CONFIG, is_sensitive_path
-from fastagent.compare import run_neon_compare
+from fastagent.compare import cancel_neon_compare, get_compare_job, run_neon_compare, start_neon_compare
 from fastagent.editor import edit_file_scoped, write_file_scoped
 from fastagent.reader import batch_read, parse_file_spec
 from fastagent.reducer import chat_json_detailed, resolve_api_key
@@ -729,6 +730,94 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list_runs(self.cfg, deepseek_only=True, stage_filter="write_runs")["runs"]), 1)
         self.assertEqual(len(list_runs(self.cfg, deepseek_only=True, stage_filter="read_runs")["runs"]), 0)
         self.assertEqual(len(list_runs(self.cfg, deepseek_only=True, stage_filter="rule_skip")["runs"]), 1)
+
+    async def test_async_neon_compare_job_lifecycle(self):
+        f1 = self.root / "x.py"
+        f1.write_text("v = 1\n")
+        record_run(
+            self.cfg,
+            {"request_id": "dddddd01", "tool": "fast_solve", "route": "deepseek", "status": "ok", "total_ms": 2000},
+            {"task": "Explain x.py", "file_specs": [str(f1)], "answer": "v is 1"},
+        )
+
+        captured_kwargs = {}
+
+        class FakeStream:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            async def readline(self):
+                if not self._lines:
+                    return b""
+                await asyncio.sleep(0.01)
+                return self._lines.pop(0)
+
+            async def read(self):
+                return b""
+
+        class FakeStreamingProc:
+            returncode = 0
+            pid = 99997
+
+            def __init__(self):
+                self.stdout = FakeStream(
+                    [
+                        (json.dumps({"event": "init"}) + "\n").encode(),
+                        (json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "v is 1"}}) + "\n").encode(),
+                        (json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Neon v is 1", "duration_seconds": 4.0, "num_turns": 1, "usage": {}}}) + "\n").encode(),
+                    ]
+                )
+                self.stderr = FakeStream([])
+
+            async def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_exec(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return FakeStreamingProc()
+
+        with patch("fastagent.compare._resolve_agy", return_value="/usr/bin/true"):
+            with patch("fastagent.compare.asyncio.create_subprocess_exec", side_effect=fake_exec):
+                started = start_neon_compare("dddddd01", self.cfg, baseline_model="gemini-4-neon-high")
+                self.assertEqual(started["status"], "running")
+                cmp_id = started["cmp_id"]
+                job = started
+                for _ in range(30):
+                    await asyncio.sleep(0.02)
+                    job = get_compare_job(cmp_id)
+                    if job["status"] != "running":
+                        break
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["chars_received"], len("v is 1"))
+        self.assertEqual(job["comparison"]["neon_response"], "Neon v is 1")
+        self.assertEqual(captured_kwargs.get("stdin"), asyncio.subprocess.DEVNULL)
+        self.assertGreaterEqual(captured_kwargs.get("limit", 0), 4 * 1024 * 1024)
+
+        class HangingProc:
+            returncode = None
+            pid = 99996
+            stdout = None
+
+            async def communicate(self):
+                await asyncio.sleep(10)
+                return b"", b""
+
+            async def wait(self):
+                return -9
+
+            def kill(self):
+                pass
+
+        with patch("fastagent.compare._resolve_agy", return_value="/usr/bin/true"):
+            with patch("fastagent.compare.asyncio.create_subprocess_exec", return_value=HangingProc()):
+                started2 = start_neon_compare("dddddd01", self.cfg, baseline_model="gemini-4-neon-medium")
+                self.assertEqual(started2["status"], "running")
+                await asyncio.sleep(0.01)
+                cancelled = await cancel_neon_compare(started2["cmp_id"])
+                self.assertEqual(cancelled["status"], "cancelled")
 
 
 if __name__ == "__main__":

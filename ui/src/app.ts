@@ -87,6 +87,20 @@ type Comparison = {
   files_compared?: string[];
 };
 
+type CompareJob = {
+  cmp_id: string;
+  request_id: string;
+  baseline_model: string;
+  status: string;
+  phase?: string;
+  elapsed_ms?: number;
+  chars_received?: number;
+  step_count?: number;
+  error?: string;
+  detail?: string;
+  comparison?: Comparison | null;
+};
+
 type TraceDoc = {
   request_id: string;
   ts?: string;
@@ -106,6 +120,7 @@ type TraceDoc = {
   caveats?: string;
   feedback?: { label: string; note: string; ts: string };
   comparisons?: Comparison[];
+  active_compare?: CompareJob | null;
   error?: string;
   cwd?: string;
   allow_write?: boolean;
@@ -157,11 +172,14 @@ const state = {
   stageFilter: "",
   baselineModel: "gemini-4-neon-xhigh",
   comparing: false,
+  activeCompare: null as CompareJob | null,
   compareError: "",
   feedbackStatus: "",
   canSendMessage: false,
   lastPollError: "",
 };
+
+let comparePollTimer: ReturnType<typeof setInterval> | null = null;
 
 const app = new App({ name: "FASTAgent Monitor", version: "1.0.0" }, {});
 
@@ -645,11 +663,27 @@ function renderTraceCompare(t: TraceDoc): string {
           ${state.comparing ? "Neon 运行中..." : "⚡ 用官方 Neon 重跑对比"}
         </button>
         ${
+          state.comparing && state.activeCompare
+            ? `<button id="btn-cancel-compare" class="btn small">取消</button>`
+            : ""
+        }
+        ${
           state.canSendMessage && hasTask
             ? `<button id="btn-chat-redo" class="btn">💬 在当前对话让 Neon 重做</button>`
             : ""
         }
       </div>
+      ${
+        state.comparing && state.activeCompare
+          ? `<div class="card mono">⏳ 官方 Neon (${esc(state.activeCompare.baseline_model)}) 运行中 · ${esc(
+              fmtMs(state.activeCompare.elapsed_ms)
+            )} · 阶段: ${esc(state.activeCompare.phase || "starting")}${
+              state.activeCompare.chars_received
+                ? ` · 已输出 ${state.activeCompare.chars_received} 字符`
+                : ""
+            }</div>`
+          : ""
+      }
       ${state.compareError ? `<div class="err-box">${esc(state.compareError)}</div>` : ""}
     </div>
     ${
@@ -803,11 +837,73 @@ async function fetchRuns(): Promise<void> {
   }
 }
 
+function stopComparePolling(): void {
+  if (comparePollTimer !== null) {
+    clearInterval(comparePollTimer);
+    comparePollTimer = null;
+  }
+}
+
+async function pollCompareOnce(cmpId: string): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: "app_get_compare_status",
+      arguments: { cmp_id: cmpId },
+    });
+    const job = extractPayload(res) as CompareJob | null;
+    if (!job) return;
+    if ((job as any).error && !job.status) {
+      stopComparePolling();
+      state.comparing = false;
+      state.activeCompare = null;
+      state.compareError = String((job as any).error);
+      render();
+      return;
+    }
+    state.activeCompare = job;
+    if (job.status === "running") {
+      render();
+      return;
+    }
+    stopComparePolling();
+    state.comparing = false;
+    state.activeCompare = null;
+    if (job.status === "done" && job.comparison) {
+      if (state.trace && state.trace.request_id === job.request_id) {
+        const existing = (state.trace.comparisons || []).filter(
+          (c) => c.cmp_id !== job.comparison!.cmp_id
+        );
+        state.trace.comparisons = [job.comparison, ...existing];
+      }
+      await fetchRuns();
+    } else if (job.status === "error") {
+      state.compareError = `${job.error || "compare_failed"}${job.detail ? `: ${job.detail}` : ""}`;
+    }
+    render();
+  } catch (e: any) {
+    stopComparePolling();
+    state.comparing = false;
+    state.activeCompare = null;
+    state.compareError = String(e?.message || e);
+    render();
+  }
+}
+
+function startComparePolling(cmpId: string): void {
+  stopComparePolling();
+  comparePollTimer = setInterval(() => {
+    void pollCompareOnce(cmpId);
+  }, 2000);
+}
+
 async function openTrace(rid: string): Promise<void> {
   state.selectedId = rid;
   state.trace = null;
   state.compareError = "";
   state.feedbackStatus = "";
+  stopComparePolling();
+  state.comparing = false;
+  state.activeCompare = null;
   render();
   try {
     const res = await app.callServerTool({
@@ -817,6 +913,11 @@ async function openTrace(rid: string): Promise<void> {
     const data = extractPayload(res);
     if (data) {
       state.trace = data;
+      if (data.active_compare && data.active_compare.status === "running") {
+        state.activeCompare = data.active_compare;
+        state.comparing = true;
+        startComparePolling(data.active_compare.cmp_id);
+      }
       render();
     }
   } catch (e: any) {
@@ -854,28 +955,54 @@ async function runCompare(): Promise<void> {
   if (!state.selectedId || state.comparing) return;
   state.comparing = true;
   state.compareError = "";
+  state.activeCompare = null;
   render();
   try {
     const res = await app.callServerTool({
-      name: "app_run_neon_compare",
+      name: "app_start_neon_compare",
       arguments: {
         request_id: state.selectedId,
         baseline_model: state.baselineModel,
       },
     });
-    const data = extractPayload(res);
-    if (data?.error) {
-      state.compareError = `${data.error}${data.detail ? `: ${data.detail}` : ""}`;
-    } else if (data && state.trace) {
-      state.trace.comparisons = [data, ...(state.trace.comparisons || [])];
-      await fetchRuns();
+    const data = extractPayload(res) as CompareJob | null;
+    if (!data || ((data as any).error && !data.cmp_id)) {
+      state.comparing = false;
+      state.compareError = data
+        ? `${(data as any).error}${(data as any).detail ? `: ${(data as any).detail}` : ""}`
+        : "start_compare_failed";
+      render();
+      return;
+    }
+    state.activeCompare = data;
+    if (data.status === "running") {
+      startComparePolling(data.cmp_id);
+      render();
+    } else {
+      await pollCompareOnce(data.cmp_id);
     }
   } catch (e: any) {
-    state.compareError = String(e?.message || e);
-  } finally {
     state.comparing = false;
+    state.activeCompare = null;
+    state.compareError = String(e?.message || e);
     render();
   }
+}
+
+async function cancelCompare(): Promise<void> {
+  const cmpId = state.activeCompare?.cmp_id;
+  if (!cmpId) return;
+  stopComparePolling();
+  try {
+    await app.callServerTool({
+      name: "app_cancel_neon_compare",
+      arguments: { cmp_id: cmpId },
+    });
+  } catch {
+  }
+  state.comparing = false;
+  state.activeCompare = null;
+  render();
 }
 
 async function sendRedoMessage(): Promise<void> {
@@ -964,6 +1091,9 @@ function bindEvents(): void {
   });
   document.getElementById("btn-run-compare")?.addEventListener("click", () => {
     void runCompare();
+  });
+  document.getElementById("btn-cancel-compare")?.addEventListener("click", () => {
+    void cancelCompare();
   });
   document.getElementById("btn-chat-redo")?.addEventListener("click", () => {
     void sendRedoMessage();

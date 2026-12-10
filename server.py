@@ -2,7 +2,13 @@ import os
 from pathlib import Path
 from typing import Any
 from mcp.server.fastmcp import FastMCP
-from fastagent.compare import run_neon_compare
+from fastagent.compare import (
+    cancel_neon_compare,
+    get_active_compare_for_request,
+    get_compare_job,
+    run_neon_compare,
+    start_neon_compare,
+)
 from fastagent.config import ROOT, load_config
 from fastagent.solver import fast_solve as run_fast_solve
 from fastagent.telemetry import get_trace, list_runs, save_feedback
@@ -67,13 +73,34 @@ def app_list_runs(
 @mcp.tool(meta=APP_ONLY_META)
 def app_get_trace(request_id: str) -> dict[str, Any]:
     """Internal app-only tool to fetch full trace, agent trajectory, diffs, reasoning chains, and saved comparisons."""
-    return get_trace(config, request_id)
+    doc = get_trace(config, request_id)
+    if not doc.get("error"):
+        doc["active_compare"] = get_active_compare_for_request(request_id)
+    return doc
 
 
 @mcp.tool(meta=APP_ONLY_META)
 def app_save_feedback(request_id: str, label: str, note: str = "") -> dict[str, Any]:
     """Internal app-only tool to save attribution feedback on a run."""
     return save_feedback(config, request_id, label, note)
+
+
+@mcp.tool(meta=APP_ONLY_META)
+def app_start_neon_compare(request_id: str, baseline_model: str = "gemini-4-neon-xhigh") -> dict[str, Any]:
+    """Internal app-only tool to start an async official agy Gemini Neon baseline comparison."""
+    return start_neon_compare(request_id=request_id, config=config, baseline_model=baseline_model)
+
+
+@mcp.tool(meta=APP_ONLY_META)
+def app_get_compare_status(cmp_id: str) -> dict[str, Any]:
+    """Internal app-only tool to poll an async Neon baseline comparison job."""
+    return get_compare_job(cmp_id=cmp_id)
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_cancel_neon_compare(cmp_id: str) -> dict[str, Any]:
+    """Internal app-only tool to cancel a running Neon baseline comparison job."""
+    return await cancel_neon_compare(cmp_id=cmp_id)
 
 
 @mcp.tool(meta=APP_ONLY_META)
