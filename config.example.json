@@ -1,0 +1,37 @@
+{
+  "max_raw_bytes": 40000,
+  "max_file_bytes": 524288,
+  "max_batch_bytes": 2097152,
+  "max_files_per_batch": 50,
+  "rg_command": "rg",
+  "agy_command": "agy",
+  "telemetry": {
+    "enabled": true,
+    "debug_trace": true,
+    "max_traces": 80,
+    "logs_dir": "logs"
+  },
+  "llm": {
+    "enabled": true,
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "decision_effort": "low",
+    "worker_effort": "max",
+    "decision_max_tokens": 2048,
+    "worker_max_tokens": 16384,
+    "min_confidence": 0.7,
+    "max_result_chars": 40000,
+    "api_key_env": "FASTAGENT_API_KEY",
+    "fallback_api_key_env": "DEEPSEEK_API_KEY",
+    "keychain_service": "fastagent-deepseek",
+    "opencode_db_path": "",
+    "opencode_integration_id": "",
+    "api_key": "",
+    "proxy": "",
+    "max_concurrency": 6,
+    "chunk_chars": 24000,
+    "timeout_seconds": 180,
+    "total_timeout_seconds": 240,
+    "allow_local_http": false
+  }
+}

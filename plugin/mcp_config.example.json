@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "FASTAgent": {
+      "command": "/path/to/FASTAgent/.venv/bin/python",
+      "args": [
+        "/path/to/FASTAgent/server.py"
+      ],
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "FASTAGENT_CONFIG": "/path/to/FASTAgent/config.local.json"
+      }
+    }
+  }
+}

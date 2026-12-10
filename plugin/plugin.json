@@ -1,0 +1,6 @@
+{
+  "name": "FASTAgent",
+  "displayName": "FASTAgent",
+  "version": "1.0.0",
+  "description": "Fast read-only codebase & document agent MCP (repo_map, batch_read, batch_grep, fast_solve) powered by DeepSeek V4.1 Flash (Decision: low / Worker & Reducer: max), with built-in FASTAgent Monitor MCP App for automatic telemetry, waterfall timings, reasoning inspection, and one-click Gemini Neon A/B comparison."
+}

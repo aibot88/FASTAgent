@@ -1,0 +1,711 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+type RunEvent = {
+  request_id: string;
+  ts?: string;
+  tool: string;
+  route?: string;
+  mode?: string;
+  status: string;
+  model?: string;
+  decision?: string;
+  confidence?: number;
+  reason?: string;
+  decision_effort?: string;
+  worker_effort?: string;
+  total_ms?: number;
+  local_io_ms?: number;
+  decision_ms?: number;
+  worker_ms?: number;
+  worker_ttfb_ms?: number;
+  worker_first_content_ms?: number;
+  tok_per_s?: number;
+  total_input_bytes?: number;
+  files_requested?: number;
+  files_read?: number;
+  reasoning_tokens?: number;
+  completion_tokens?: number;
+  prompt_tokens?: number;
+  error?: string | null;
+  feedback_label?: string;
+  feedback_note?: string;
+  comparison_count?: number;
+};
+
+type Kpis = {
+  total_runs: number;
+  by_tool: Record<string, number>;
+  fast_solve_total: number;
+  sweet_spot_hits: number;
+  sweet_spot_rate: number | null;
+  local_required_count: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  avg_reasoning_tokens: number | null;
+  avg_tok_per_s: number | null;
+  feedback_counts: Record<string, number>;
+  comparisons_count: number;
+};
+
+type Comparison = {
+  cmp_id: string;
+  request_id: string;
+  ts: string;
+  baseline_model: string;
+  status: string;
+  neon_elapsed_ms: number;
+  fast_elapsed_ms: number;
+  elapsed_diff_ms: number;
+  speedup_ratio: number | null;
+  neon_num_turns: number;
+  neon_usage?: Record<string, number>;
+  fast_usage?: {
+    decision?: Record<string, number>;
+    worker?: Record<string, number>;
+  };
+  neon_response: string;
+  fast_response: string;
+  files_compared?: string[];
+};
+
+type TraceDoc = {
+  request_id: string;
+  ts?: string;
+  event?: RunEvent;
+  task?: string;
+  query?: string;
+  context_preview?: string;
+  file_specs?: unknown[];
+  files_resolved?: string[];
+  file_errors?: Array<{ path: string; status: string }>;
+  decision_reasoning?: string;
+  worker_reasoning?: string;
+  chunk_reasoning?: string[];
+  answer?: string;
+  findings?: Array<{ file: string; lines: string; evidence: string }>;
+  citations?: string[];
+  caveats?: string;
+  feedback?: { label: string; note: string; ts: string };
+  comparisons?: Comparison[];
+  error?: string;
+};
+
+const state = {
+  kpis: null as Kpis | null,
+  runs: [] as RunEvent[],
+  selectedId: "",
+  trace: null as TraceDoc | null,
+  activeTab: "result" as "result" | "reasoning" | "compare",
+  autoRefresh: true,
+  toolFilter: "",
+  statusFilter: "",
+  baselineModel: "gemini-4-neon-xhigh",
+  comparing: false,
+  compareError: "",
+  feedbackStatus: "",
+  canSendMessage: false,
+  lastPollError: "",
+};
+
+const app = new App({ name: "FASTAgent Monitor", version: "1.0.0" }, {});
+
+function esc(v: unknown): string {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return "—";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function fmtTime(ts?: string): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts.slice(11, 19);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function extractPayload(res: any): any {
+  if (!res) return null;
+  if (res.structuredContent && typeof res.structuredContent === "object") {
+    return res.structuredContent;
+  }
+  const txt = res.content?.[0]?.text;
+  if (typeof txt === "string") {
+    try {
+      return JSON.parse(txt);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function fbIcon(label?: string): string {
+  if (label === "win") return "👍 胜出";
+  if (label === "route_wrong") return "👎 路由误判";
+  if (label === "missing_context") return "👎 缺文件";
+  if (label === "quality_gap") return "👎 质量差距";
+  return "";
+}
+
+function renderWaterfall(ev: RunEvent): string {
+  const total = Math.max(1, ev.total_ms || 1);
+  const io = Math.max(0, ev.local_io_ms || 0);
+  const dec = Math.max(0, ev.decision_ms || 0);
+  const wTotal = Math.max(0, ev.worker_ms || 0);
+  const fc = ev.worker_first_content_ms;
+  const wThink = fc && fc > 0 ? Math.min(wTotal, fc) : Math.round(wTotal * 0.7);
+  const wOut = Math.max(0, wTotal - wThink);
+  const pIo = Math.round((io / total) * 100);
+  const pDec = Math.round((dec / total) * 100);
+  const pThink = Math.round((wThink / total) * 100);
+  const pOut = Math.max(0, 100 - pIo - pDec - pThink);
+  return `
+    <div class="wf" title="IO ${io}ms | Dec ${dec}ms | Think ${wThink}ms | Out ${wOut}ms">
+      ${pIo > 0 ? `<span class="wf-io" style="width:${pIo}%"></span>` : ""}
+      ${pDec > 0 ? `<span class="wf-dec" style="width:${pDec}%"></span>` : ""}
+      ${pThink > 0 ? `<span class="wf-think" style="width:${pThink}%"></span>` : ""}
+      ${pOut > 0 ? `<span class="wf-out" style="width:${pOut}%"></span>` : ""}
+    </div>
+  `;
+}
+
+function renderKpis(): string {
+  const k = state.kpis;
+  if (!k) return "";
+  const rate = k.sweet_spot_rate !== null ? `${k.sweet_spot_rate}%` : "—";
+  const p50 = fmtMs(k.p50_ms);
+  const p95 = fmtMs(k.p95_ms);
+  const rt = k.avg_reasoning_tokens !== null ? String(k.avg_reasoning_tokens) : "—";
+  const tps = k.avg_tok_per_s !== null ? `${k.avg_tok_per_s}` : "—";
+  return `
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-l">Total Runs</div><div class="kpi-v">${k.total_runs}</div></div>
+      <div class="kpi"><div class="kpi-l">Sweet-Spot Hit</div><div class="kpi-v">${rate} <span class="muted">(${k.sweet_spot_hits}/${k.fast_solve_total})</span></div></div>
+      <div class="kpi"><div class="kpi-l">P50 / P95</div><div class="kpi-v">${p50} / ${p95}</div></div>
+      <div class="kpi"><div class="kpi-l">Avg Think Tok</div><div class="kpi-v">${rt}</div></div>
+      <div class="kpi"><div class="kpi-l">Avg tok/s</div><div class="kpi-v">${tps}</div></div>
+      <div class="kpi"><div class="kpi-l">A/B Compares</div><div class="kpi-v">${k.comparisons_count}</div></div>
+    </div>
+  `;
+}
+
+function renderRunList(): string {
+  if (!state.runs.length) {
+    return `<div class="empty">暂无运行记录。在对话中调用 FASTAgent 工具后这里会自动刷新。</div>`;
+  }
+  return state.runs
+    .map((ev) => {
+      const sel = ev.request_id === state.selectedId ? "run-row selected" : "run-row";
+      const routeTag =
+        ev.tool === "fast_solve"
+          ? `${ev.route || "?"} ${ev.route === "deepseek" ? ev.worker_effort || "max" : ev.decision_effort || "low"}`
+          : ev.mode || "raw";
+      const stCls =
+        ev.status === "ok"
+          ? "badge ok"
+          : ev.status === "local_required"
+            ? "badge warn"
+            : "badge err";
+      const fb = fbIcon(ev.feedback_label);
+      const cmp = ev.comparison_count ? `<span class="badge info">A/B×${ev.comparison_count}</span>` : "";
+      return `
+        <div class="${sel}" data-rid="${esc(ev.request_id)}">
+          <div class="run-top">
+            <span class="mono muted">${esc(fmtTime(ev.ts))}</span>
+            <span class="badge tool">${esc(ev.tool)}</span>
+            <span class="badge route">${esc(routeTag)}</span>
+            <span class="${stCls}">${esc(ev.status)}</span>
+            ${cmp}
+            ${fb ? `<span class="badge fb">${esc(fb)}</span>` : ""}
+            <span class="spacer"></span>
+            <span class="mono">${esc(fmtMs(ev.total_ms))}</span>
+            ${ev.reasoning_tokens ? `<span class="mono muted">${ev.reasoning_tokens}rt</span>` : ""}
+          </div>
+          ${renderWaterfall(ev)}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function parseFileLink(cite: string): string {
+  const m = cite.match(/^(.*?):L?\d+/);
+  return m ? m[1] : cite;
+}
+
+function renderTraceResult(t: TraceDoc): string {
+  const promptText = t.task || t.query || "(no task/query recorded)";
+  const files = t.files_resolved || [];
+  const errs = t.file_errors || [];
+  const cites = t.citations || [];
+  const findings = t.findings || [];
+  return `
+    <div class="sec">
+      <div class="sec-t">Task / Query</div>
+      <pre class="code">${esc(promptText)}</pre>
+    </div>
+    ${
+      files.length
+        ? `<div class="sec"><div class="sec-t">Files Read (${files.length})</div><div class="chips">${files
+            .map(
+              (f) =>
+                `<button class="chip link-btn" data-open-file="${esc(f)}">${esc(f.split("/").slice(-2).join("/"))}</button>`
+            )
+            .join("")}</div></div>`
+        : ""
+    }
+    ${
+      errs.length
+        ? `<div class="sec"><div class="sec-t">File Errors</div><div class="muted">${errs
+            .map((e) => `${esc(e.path)}: <b>${esc(e.status)}</b>`)
+            .join("<br>")}</div></div>`
+        : ""
+    }
+    ${
+      t.answer
+        ? `<div class="sec"><div class="sec-t">Answer</div><pre class="code">${esc(t.answer)}</pre></div>`
+        : ""
+    }
+    ${
+      findings.length
+        ? `<div class="sec"><div class="sec-t">Reduced Findings (${findings.length})</div>${findings
+            .map(
+              (f) =>
+                `<div class="card"><div class="mono"><b>${esc(f.file)}</b> ${esc(f.lines)}</div><div>${esc(f.evidence)}</div></div>`
+            )
+            .join("")}</div>`
+        : ""
+    }
+    ${
+      cites.length
+        ? `<div class="sec"><div class="sec-t">Citations</div><div class="chips">${cites
+            .map(
+              (c) =>
+                `<button class="chip link-btn" data-open-file="${esc(parseFileLink(c))}">${esc(c)}</button>`
+            )
+            .join("")}</div></div>`
+        : ""
+    }
+    ${
+      t.caveats
+        ? `<div class="sec"><div class="sec-t">Caveats</div><div class="muted">${esc(t.caveats)}</div></div>`
+        : ""
+    }
+  `;
+}
+
+function renderTraceReasoning(t: TraceDoc): string {
+  const ev = t.event;
+  const chunks = t.chunk_reasoning || [];
+  return `
+    <div class="sec">
+      <div class="sec-t">Decision (${esc(ev?.decision_effort || "low")}) — ${esc(ev?.decision || "—")} (${ev?.confidence ?? "—"})</div>
+      <div class="muted">${esc(ev?.reason || "—")}</div>
+      ${
+        t.decision_reasoning
+          ? `<pre class="code">${esc(t.decision_reasoning)}</pre>`
+          : `<div class="muted">无 Decision 思考链原文</div>`
+      }
+    </div>
+    <div class="sec">
+      <div class="sec-t">Worker (${esc(ev?.worker_effort || "max")}) Reasoning</div>
+      ${
+        t.worker_reasoning
+          ? `<pre class="code">${esc(t.worker_reasoning)}</pre>`
+          : chunks.length
+            ? chunks.map((c, i) => `<div class="muted">Chunk ${i + 1}</div><pre class="code">${esc(c)}</pre>`).join("")
+            : `<div class="muted">无 Worker 思考链原文</div>`
+      }
+    </div>
+  `;
+}
+
+function renderComparisonCard(c: Comparison): string {
+  const sp =
+    c.speedup_ratio !== null && c.speedup_ratio !== undefined
+      ? c.speedup_ratio >= 1
+        ? `<span class="badge ok">FASTAgent 快 ${c.speedup_ratio}x</span>`
+        : `<span class="badge err">Neon 快 ${(1 / c.speedup_ratio).toFixed(2)}x</span>`
+      : "";
+  const nu = c.neon_usage || {};
+  const fw = c.fast_usage?.worker || {};
+  const fd = c.fast_usage?.decision || {};
+  const fastThink = (fw.reasoning_tokens || 0) + (fd.reasoning_tokens || 0);
+  const neonThink = nu.thinking_tokens || 0;
+  return `
+    <div class="cmp-box">
+      <div class="cmp-head">
+        <span><b>${esc(c.baseline_model)}</b> · ${esc(c.status)}</span>
+        ${sp}
+        <span class="mono muted">${esc(fmtTime(c.ts))}</span>
+      </div>
+      <div class="cmp-grid">
+        <div class="cmp-col">
+          <div class="cmp-col-h">FASTAgent (${esc(fmtMs(c.fast_elapsed_ms))})</div>
+          <div class="muted mono">Think: ${fastThink} tok · Out: ${fw.completion_tokens || 0} tok</div>
+          <pre class="code">${esc(c.fast_response || "(empty)")}</pre>
+        </div>
+        <div class="cmp-col">
+          <div class="cmp-col-h">Neon Baseline (${esc(fmtMs(c.neon_elapsed_ms))})</div>
+          <div class="muted mono">Think: ${neonThink} tok · Out: ${nu.output_tokens || 0} tok · Turns: ${c.neon_num_turns}</div>
+          <pre class="code">${esc(c.neon_response || "(empty)")}</pre>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderTraceCompare(t: TraceDoc): string {
+  const cmps = t.comparisons || [];
+  const hasTask = Boolean(t.task || t.query);
+  return `
+    <div class="sec">
+      <div class="cmp-bar">
+        <select id="baseline-select" ${state.comparing ? "disabled" : ""}>
+          <option value="gemini-4-neon-xhigh" ${state.baselineModel === "gemini-4-neon-xhigh" ? "selected" : ""}>gemini-4-neon-xhigh</option>
+          <option value="gemini-4-neon-high" ${state.baselineModel === "gemini-4-neon-high" ? "selected" : ""}>gemini-4-neon-high</option>
+          <option value="gemini-4-neon-medium" ${state.baselineModel === "gemini-4-neon-medium" ? "selected" : ""}>gemini-4-neon-medium</option>
+        </select>
+        <button id="btn-run-compare" class="btn primary" ${state.comparing || !hasTask ? "disabled" : ""}>
+          ${state.comparing ? "Neon 运行中..." : "⚡ 用官方 Neon 重跑对比"}
+        </button>
+        ${
+          state.canSendMessage && hasTask
+            ? `<button id="btn-chat-redo" class="btn">💬 在当前对话让 Neon 重做</button>`
+            : ""
+        }
+      </div>
+      ${state.compareError ? `<div class="err-box">${esc(state.compareError)}</div>` : ""}
+    </div>
+    ${
+      cmps.length
+        ? cmps.map(renderComparisonCard).join("")
+        : `<div class="muted">尚未运行 Neon A/B 对比。点击上方按钮直接用官方 Gemini Neon 同题重跑并排比对。</div>`
+    }
+  `;
+}
+
+function renderInspector(): string {
+  const t = state.trace;
+  if (!state.selectedId) {
+    return `<div class="inspector empty">点击左侧或上方任意一条运行记录，查看思考链、文件差异或一键与官方 Neon 做 A/B 对比。</div>`;
+  }
+  if (!t) {
+    return `<div class="inspector empty">正在加载 Trace ${esc(state.selectedId)}...</div>`;
+  }
+  if (t.error) {
+    return `<div class="inspector err-box">加载失败: ${esc(t.error)}</div>`;
+  }
+  const ev = t.event || ({} as RunEvent);
+  const currentFb = t.feedback?.label || "";
+  return `
+    <div class="inspector">
+      <div class="insp-head">
+        <div>
+          <span class="mono"><b>#${esc(t.request_id)}</b></span>
+          <span class="badge tool">${esc(ev.tool)}</span>
+          <span class="mono muted">${esc(ev.model || "local")} · total ${esc(fmtMs(ev.total_ms))}</span>
+          ${ev.worker_ttfb_ms ? `<span class="mono muted">ttfb ${esc(fmtMs(ev.worker_ttfb_ms))}</span>` : ""}
+          ${ev.tok_per_s ? `<span class="mono muted">${ev.tok_per_s} tok/s</span>` : ""}
+        </div>
+        <button id="btn-close-insp" class="btn small">关闭</button>
+      </div>
+      <div class="fb-bar">
+        <button class="btn small ${currentFb === "win" ? "active-ok" : ""}" data-fb="win">👍 胜出</button>
+        <button class="btn small ${currentFb === "route_wrong" ? "active-err" : ""}" data-fb="route_wrong">👎 路由误判</button>
+        <button class="btn small ${currentFb === "missing_context" ? "active-err" : ""}" data-fb="missing_context">👎 缺文件</button>
+        <button class="btn small ${currentFb === "quality_gap" ? "active-err" : ""}" data-fb="quality_gap">👎 质量差距</button>
+        <input id="fb-note" type="text" placeholder="归因备注（可选）" value="${esc(t.feedback?.note || "")}" />
+        ${state.feedbackStatus ? `<span class="muted">${esc(state.feedbackStatus)}</span>` : ""}
+      </div>
+      <div class="tabs">
+        <button class="tab ${state.activeTab === "result" ? "active" : ""}" data-tab="result">结果与引用</button>
+        <button class="tab ${state.activeTab === "reasoning" ? "active" : ""}" data-tab="reasoning">思考链</button>
+        <button class="tab ${state.activeTab === "compare" ? "active" : ""}" data-tab="compare">Neon A/B 对比 (${(t.comparisons || []).length})</button>
+      </div>
+      <div class="tab-body">
+        ${
+          state.activeTab === "result"
+            ? renderTraceResult(t)
+            : state.activeTab === "reasoning"
+              ? renderTraceReasoning(t)
+              : renderTraceCompare(t)
+        }
+      </div>
+    </div>
+  `;
+}
+
+function render(): void {
+  const root = document.getElementById("root");
+  if (!root) return;
+  root.innerHTML = `
+    <div class="app">
+      <div class="topbar">
+        <div class="title">
+          <span class="dot ${state.autoRefresh ? "on" : ""}"></span>
+          <b>FASTAgent Monitor</b>
+        </div>
+        <div class="controls">
+          <select id="filter-tool">
+            <option value="" ${state.toolFilter === "" ? "selected" : ""}>All Tools</option>
+            <option value="fast_solve" ${state.toolFilter === "fast_solve" ? "selected" : ""}>fast_solve</option>
+            <option value="batch_read" ${state.toolFilter === "batch_read" ? "selected" : ""}>batch_read</option>
+            <option value="batch_grep" ${state.toolFilter === "batch_grep" ? "selected" : ""}>batch_grep</option>
+            <option value="repo_map" ${state.toolFilter === "repo_map" ? "selected" : ""}>repo_map</option>
+          </select>
+          <select id="filter-status">
+            <option value="" ${state.statusFilter === "" ? "selected" : ""}>All Status</option>
+            <option value="ok" ${state.statusFilter === "ok" ? "selected" : ""}>ok</option>
+            <option value="local_required" ${state.statusFilter === "local_required" ? "selected" : ""}>local_required</option>
+          </select>
+          <button id="btn-auto" class="btn small">${state.autoRefresh ? "自动刷新: ON" : "自动刷新: OFF"}</button>
+          <button id="btn-refresh" class="btn small">刷新</button>
+        </div>
+      </div>
+      ${state.lastPollError ? `<div class="err-box">${esc(state.lastPollError)}</div>` : ""}
+      ${renderKpis()}
+      <div class="main">
+        <div class="runs-panel">${renderRunList()}</div>
+        ${renderInspector()}
+      </div>
+    </div>
+  `;
+  bindEvents();
+}
+
+async function fetchRuns(): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: "app_list_runs",
+      arguments: {
+        limit: 50,
+        tool_filter: state.toolFilter,
+        status_filter: state.statusFilter,
+      },
+    });
+    const data = extractPayload(res);
+    if (data && !data.error) {
+      state.kpis = data.kpis || null;
+      state.runs = data.runs || [];
+      state.lastPollError = "";
+      render();
+    }
+  } catch (e: any) {
+    state.lastPollError = `刷新失败: ${e?.message || e}`;
+    render();
+  }
+}
+
+async function openTrace(rid: string): Promise<void> {
+  state.selectedId = rid;
+  state.trace = null;
+  state.compareError = "";
+  state.feedbackStatus = "";
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_get_trace",
+      arguments: { request_id: rid },
+    });
+    const data = extractPayload(res);
+    if (data) {
+      state.trace = data;
+      render();
+    }
+  } catch (e: any) {
+    state.trace = { request_id: rid, error: String(e?.message || e) };
+    render();
+  }
+}
+
+async function submitFeedback(label: string): Promise<void> {
+  if (!state.selectedId) return;
+  const noteEl = document.getElementById("fb-note") as HTMLInputElement | null;
+  const note = noteEl ? noteEl.value : "";
+  state.feedbackStatus = "保存中...";
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_feedback",
+      arguments: { request_id: state.selectedId, label, note },
+    });
+    const data = extractPayload(res);
+    if (data?.status === "ok") {
+      state.feedbackStatus = "已保存";
+      if (state.trace) state.trace.feedback = data.feedback;
+      await fetchRuns();
+    } else {
+      state.feedbackStatus = data?.error || "保存失败";
+    }
+  } catch (e: any) {
+    state.feedbackStatus = String(e?.message || e);
+  }
+  render();
+}
+
+async function runCompare(): Promise<void> {
+  if (!state.selectedId || state.comparing) return;
+  state.comparing = true;
+  state.compareError = "";
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_run_neon_compare",
+      arguments: {
+        request_id: state.selectedId,
+        baseline_model: state.baselineModel,
+      },
+    });
+    const data = extractPayload(res);
+    if (data?.error) {
+      state.compareError = `${data.error}${data.detail ? `: ${data.detail}` : ""}`;
+    } else if (data && state.trace) {
+      state.trace.comparisons = [data, ...(state.trace.comparisons || [])];
+      await fetchRuns();
+    }
+  } catch (e: any) {
+    state.compareError = String(e?.message || e);
+  } finally {
+    state.comparing = false;
+    render();
+  }
+}
+
+async function sendRedoMessage(): Promise<void> {
+  if (!state.trace) return;
+  const taskText = state.trace.task || state.trace.query || "";
+  const files = (state.trace.files_resolved || []).join(", ");
+  const msg = `刚才 FASTAgent (#${state.trace.request_id}) 的处理结果不够理想。请不要调用 FASTAgent，由你（Gemini Neon）直接独立重做以下任务以便对比效果：\n任务：${taskText}${files ? `\n相关文件：${files}` : ""}`;
+  try {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: msg }],
+    });
+  } catch (e: any) {
+    state.compareError = `发送失败: ${e?.message || e}`;
+    render();
+  }
+}
+
+async function openFileInPane(filePath: string): Promise<void> {
+  if (!filePath.startsWith("/")) return;
+  try {
+    await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri: `file://${filePath}` },
+      },
+      {} as any
+    );
+  } catch {
+  }
+}
+
+function bindEvents(): void {
+  document.getElementById("btn-refresh")?.addEventListener("click", () => {
+    void fetchRuns();
+  });
+  document.getElementById("btn-auto")?.addEventListener("click", () => {
+    state.autoRefresh = !state.autoRefresh;
+    render();
+  });
+  document.getElementById("filter-tool")?.addEventListener("change", (e) => {
+    state.toolFilter = (e.target as HTMLSelectElement).value;
+    void fetchRuns();
+  });
+  document.getElementById("filter-status")?.addEventListener("change", (e) => {
+    state.statusFilter = (e.target as HTMLSelectElement).value;
+    void fetchRuns();
+  });
+  document.querySelectorAll<HTMLElement>(".run-row").forEach((el) => {
+    el.addEventListener("click", () => {
+      const rid = el.dataset.rid;
+      if (rid) void openTrace(rid);
+    });
+  });
+  document.getElementById("btn-close-insp")?.addEventListener("click", () => {
+    state.selectedId = "";
+    state.trace = null;
+    render();
+  });
+  document.querySelectorAll<HTMLElement>(".tab").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tab = el.dataset.tab as "result" | "reasoning" | "compare";
+      if (tab) {
+        state.activeTab = tab;
+        render();
+      }
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-fb]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const lbl = el.dataset.fb;
+      if (lbl) void submitFeedback(lbl);
+    });
+  });
+  document.getElementById("baseline-select")?.addEventListener("change", (e) => {
+    state.baselineModel = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("btn-run-compare")?.addEventListener("click", () => {
+    void runCompare();
+  });
+  document.getElementById("btn-chat-redo")?.addEventListener("click", () => {
+    void sendRedoMessage();
+  });
+  document.querySelectorAll<HTMLElement>("[data-open-file]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const p = el.dataset.openFile;
+      if (p) void openFileInPane(p);
+    });
+  });
+}
+
+app.ontoolinput = () => {
+  render();
+};
+
+app.ontoolresult = (result) => {
+  const data = extractPayload(result);
+  if (data && (data.kpis || data.runs)) {
+    state.kpis = data.kpis || null;
+    state.runs = data.runs || [];
+    render();
+  } else {
+    void fetchRuns();
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init(): Promise<void> {
+  render();
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  const caps = app.getHostCapabilities();
+  state.canSendMessage = Boolean(caps && (caps as any).message);
+  await fetchRuns();
+  setInterval(() => {
+    if (state.autoRefresh && !state.comparing) {
+      void fetchRuns();
+    }
+  }, 3000);
+}
+
+void init();
