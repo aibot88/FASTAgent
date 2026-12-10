@@ -129,6 +129,18 @@ Then ask your agent: `"Open FASTAgent Monitor"` (calls `open_monitor`).
 
 ---
 
+## ⚡ Antigravity Routing & Latency Hygiene
+
+[`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) also ships hardcoded routing and latency hygiene rules inspired by [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast), layered on top of FASTAgent's 3-layer gating:
+
+- **Allowlisted `read_file` Hybrid Routing**: Small/single-file reads (`1–2` files `<=800` lines or known ranges) stay on Antigravity's locally allowlisted `read_file` (`0` cloud safety reviews), while scoped multi-step tasks batch into `fast_solve`.
+- **Zero Blind Schema Reads**: Inline schemas in `AGENTS.md` skip extra tool-schema file reads on first call.
+- **Plan-Mode Write Guard**: Blocks `allow_write=True` during read-only Plan Mode.
+- **Image & Cache/SSE Hygiene**: Enforces `>150k`-token image delegation, `3–5` file write-batch splitting under `120s` SSE limits, and compact subagent reporting.
+- **Noisy-File Exclusions**: Internal `batch_grep` skips lockfiles (`package-lock.json`, `yarn.lock`, `uv.lock`, `Cargo.lock`, etc.), `*.min.{js,css,mjs,cjs}`, and `*.map` by default unless explicitly targeted via `glob`.
+
+---
+
 ## 🧪 Development & Testing
 
 ```bash

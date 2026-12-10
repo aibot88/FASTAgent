@@ -20,6 +20,20 @@ DEFAULT_EXCLUDES = [
     "!*.pfx",
 ]
 
+NOISY_EXCLUDES = [
+    "!package-lock.json",
+    "!yarn.lock",
+    "!pnpm-lock.yaml",
+    "!Cargo.lock",
+    "!uv.lock",
+    "!poetry.lock",
+    "!*.min.js",
+    "!*.min.css",
+    "!*.min.mjs",
+    "!*.min.cjs",
+    "!*.map",
+]
+
 
 _MATCH_LINE_RE = re.compile(r"^(.+?):(\d+):")
 
@@ -148,6 +162,9 @@ async def batch_grep(
             cmd.extend(["-g", ex])
         if glob.strip():
             cmd.extend(["-g", glob.strip()])
+        else:
+            for ex in NOISY_EXCLUDES:
+                cmd.extend(["-g", ex])
         cmd.extend(["--", pat, "."])
         async with sem:
             try:

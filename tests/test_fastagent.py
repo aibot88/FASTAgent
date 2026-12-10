@@ -517,6 +517,8 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         sub.mkdir()
         (sub / "mod.py").write_text("class Auth:\n    def check(self):\n        return 'ok'\n")
         (sub / "util.js").write_text("export function parseToken(x) { return x; }\n")
+        (self.root / "package-lock.json").write_text('{"name": "Auth"}\n')
+        (self.root / "bundle.min.js").write_text("function Auth(){return 1}\n")
         (self.root / ".env").write_text("Auth=secret\n")
 
         grep_res = await batch_grep(str(self.root), ["Auth", "parseToken"], self.cfg)
@@ -524,7 +526,12 @@ class FastReadTest(unittest.IsolatedAsyncioTestCase):
         combined = "\n".join(m["output"] for m in grep_res["matches"])
         self.assertIn("mod.py", combined)
         self.assertIn("util.js", combined)
+        self.assertNotIn("package-lock.json", combined)
+        self.assertNotIn("bundle.min.js", combined)
         self.assertNotIn(".env", combined)
+
+        targeted_res = await batch_grep(str(self.root), ["Auth"], self.cfg, glob="*.min.js")
+        self.assertIn("bundle.min.js", targeted_res["matches"][0]["output"])
 
         grep_trace = get_trace(self.cfg, grep_res["request_id"])
         self.assertEqual(grep_trace["root"], str(self.root.resolve()))
